@@ -21,7 +21,12 @@ export default function NotificationBell({
   const unreadCount = (notifications ?? []).filter((n) => !n.read_at).length + (updateAvailable ? 1 : 0);
 
   return (
-    <div className="relative">
+    // На десктопе (placement="down" в строке профиля сайдбара) обёртка
+    // НЕ relative: containing block панели — сама строка (relative в
+    // AppShell.tsx), и панель растягивается на ширину сайдбара вместо
+    // привязки к 44-пиксельной кнопке. Реальный случай 27.11: сайдбар
+    // ~390px, панель 288px правым краем у кнопки — левая треть за экраном.
+    <div className={placement === "down" ? "relative lg:static" : "relative"}>
       <button
         onClick={() => setOpen((v) => !v)}
         title="Уведомления"
@@ -47,7 +52,7 @@ export default function NotificationBell({
               Нужен разный якорь на разных брейкпоинтах, не один и тот же. */}
           <div
             className={`absolute z-30 max-h-96 w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border bg-surface shadow-lg ${
-              placement === "down" ? "right-0 top-full mt-1" : "bottom-full right-0 mb-1 lg:left-0 lg:right-auto"
+              placement === "down" ? "right-0 top-full mt-1 lg:left-4 lg:right-4 lg:w-auto" : "bottom-full right-0 mb-1 lg:left-0 lg:right-auto"
             }`}
           >
             <div className="flex items-center justify-between border-b px-3 py-2">

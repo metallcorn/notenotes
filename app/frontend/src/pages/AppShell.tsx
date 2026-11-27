@@ -798,7 +798,10 @@ export default function AppShell() {
             обрезает всплывающие окна UserMenu/NotificationBell, у которых
             containing block лежит внутри скролл-контейнера (классический
             CSS-баг с overflow, который "перекрывает интерфейсом" попапы). */}
-        <div className="hidden items-center gap-2 px-4 pb-1 pt-4 lg:flex">
+        {/* relative — containing block для панели колокольчика (см.
+            NotificationBell.tsx): на десктопе она растягивается на ширину
+            этой строки, а не висит на правом краю кнопки. */}
+        <div className="relative hidden items-center gap-2 px-4 pb-1 pt-4 lg:flex">
           <UserMenu />
           <NotificationBell updateAvailable={updateAvailable} onOpenReminder={openReminder} placement="down" />
         </div>
