@@ -89,48 +89,83 @@ def _format(agenda: dict, tz_name: str | None, *, now: datetime | None = None) -
     today = agenda["today"]
     lines: list[str] = []
     keyboard: list[list[dict]] = []
+    broken = 0
     for e in agenda["entries"]:
-        if not e["at"].startswith(today):
+        # «День» — по часам человека (tools/agenda.py). Раньше сверяли с
+        # началом строки «at», а она в UTC: событие без времени лежит как
+        # вчерашние 23:00 и в «сегодня» не попадало никогда.
+        if e.get("день") != today:
             continue
+        # Рутины — отдельно, сводка — отдельно (решение владельца 29.11).
+        # У приёма свой пинг в свой час, свои кнопки и свой дневной итог
+        # (routines.py); в сводке «что сегодня» таблеткам по расписанию
+        # делать нечего — они одни и те же каждый день.
+        if e["kind"] == "приём":
+            continue
+        all_day = bool(e.get("весь_день"))
         at = _entry_time(e)
         # Прошедшее не показываем. Живой случай 23.09: запись на приём в
         # 08:00 попала в сводку, ушедшую в 09:00 — через час после. Для
         # уведомления «сегодня в 08:00» в 09:00 нет никакого смысла, а
-        # доверие к сводке оно подрывает сразу.
-        if at is not None and at <= now:
+        # доверие к сводке оно подрывает сразу. Событие без времени идёт
+        # весь день и прошедшим не считается.
+        if not all_day and at is not None and at <= now:
             continue
         try:
-            when = at.astimezone(tz).strftime("%H:%M") if at else ""
+            when = at.astimezone(tz).strftime("%H:%M") if at and not all_day else ""
         except Exception:
             when = ""
-        if e["kind"] == "напоминание":
-            lines.append(f"⏰ {when} {e['title']}".strip())
-            row = [{
-                "text": f"✓ Сделано: {e['title'][:30]}",
-                "callback_data": f"{CALLBACK_PREFIX}r:{e['reminder_id']}",
-            }]
-            # У напоминания заметка-источник есть не всегда (его могли
-            # поставить «просто так»), поэтому кнопка — только когда есть
-            # куда вести.
-            if e.get("url"):
-                row.append({"text": "📄 Открыть", "url": e["url"]})
-            keyboard.append(row)
-        else:
-            src = f" — {e['source_note']}" if e.get("source_note") else ""
-            lines.append(f"📌 {when} {e['title']}{src}".strip())
-            keyboard.append([
-                # Кнопка «открыть» — прямой запрос владельца 10.10: сводка
-                # сообщает о событии, распознанном в заметке, а попасть в
-                # саму заметку было неоткуда. Это обычная URL-кнопка, не
-                # callback: Telegram открывает ссылку сам, лишнего хода
-                # через наш сервер не нужно.
-                *([{"text": "📄 Открыть", "url": e["url"]}] if e.get("url") else []),
-                {
-                    "text": f"✗ Не актуально: {e['title'][:26]}",
-                    "callback_data": f"{CALLBACK_PREFIX}e:{e['item_id']}:{event_key(e['at'], e['title'])}",
-                },
-            ])
+        # Одна запись, которую не удалось оформить, не должна отнимать всю
+        # сводку — но и молча пропадать не должна (строка в конце).
+        try:
+            line, row = _entry_line(e, when)
+        except Exception:
+            logger.exception("Запись адженды не оформилась для сводки: kind=%s", e.get("kind"))
+            broken += 1
+            continue
+        lines.append(line)
+        keyboard.append(row)
+    if broken:
+        lines.append(f"⚠️ Ещё {broken} на сегодня не показано из-за ошибки — загляните в «Активность»")
     return "\n".join(lines), keyboard
+
+
+def _entry_line(e: dict, when: str) -> tuple[str, list[dict]]:
+    """Строка и ряд кнопок одной записи.
+
+    Развилка — по тому, ЧЕМ запись закрывается, а не по названию вида.
+    Случай 29.11: развилка была «напоминание / всё остальное», и когда в
+    адженде появились новые виды (срок документа, приём рутины), они
+    пошли по ветке распознанных событий, где нужен item_id. Его у них
+    нет — KeyError ронял сводку целиком, каждое утро, у всех, месяц.
+    (Приёмы сюда не доходят вовсе, см. _format.)
+    """
+    title = e["title"]
+    head = " ".join(x for x in (when, title) if x)
+    if e.get("reminder_id"):
+        row = [{
+            "text": f"✓ Сделано: {title[:30]}",
+            "callback_data": f"{CALLBACK_PREFIX}r:{e['reminder_id']}",
+        }]
+        # У напоминания заметка-источник есть не всегда (его могли
+        # поставить «просто так»), поэтому кнопка — только когда есть
+        # куда вести.
+        if e.get("url"):
+            row.append({"text": "📄 Открыть", "url": e["url"]})
+        return f"⏰ {head}", row
+    src = f" — {e['source_note']}" if e.get("source_note") else ""
+    return f"📌 {head}{src}", [
+        # Кнопка «открыть» — прямой запрос владельца 10.10: сводка
+        # сообщает о событии, распознанном в заметке, а попасть в
+        # саму заметку было неоткуда. Это обычная URL-кнопка, не
+        # callback: Telegram открывает ссылку сам, лишнего хода
+        # через наш сервер не нужно.
+        *([{"text": "📄 Открыть", "url": e["url"]}] if e.get("url") else []),
+        {
+            "text": f"✗ Не актуально: {title[:26]}",
+            "callback_data": f"{CALLBACK_PREFIX}e:{e['item_id']}:{event_key(e['at'], title)}",
+        },
+    ]
 
 
 def _early_tomorrow(agenda: dict, user: User, now: datetime) -> list[str]:
@@ -146,7 +181,9 @@ def _early_tomorrow(agenda: dict, user: User, now: datetime) -> list[str]:
     tomorrow = (now.astimezone(tz).date() + timedelta(days=1)).isoformat()
     lines: list[str] = []
     for e in agenda["entries"]:
-        if not e["at"].startswith(tomorrow):
+        # Событие без времени завтрашняя сводка покажет вовремя — оно на
+        # весь день. Приёмов рутин в сводке нет вовсе (см. _format).
+        if e.get("день") != tomorrow or e.get("весь_день") or e["kind"] == "приём":
             continue
         at = _entry_time(e)
         if at is None:
@@ -291,6 +328,31 @@ async def _send_for(db, user: User) -> bool:
     return sent
 
 
+async def _report_failure(db, user: User) -> None:
+    """Сказать человеку, что сводка НЕ СОБРАЛАСЬ — вместо тишины.
+
+    Тишина у сводки значит «на сегодня ничего» (пустую не шлём). Поэтому
+    упавшая сводка неотличима от пустого дня: с конца октября по 29.11
+    она падала каждое утро, в логе была ошибка, а человек видел просто
+    спокойные дни — и узнал, только пропустив событие. Ошибку здесь не
+    исправить, но выдавать её за пустой день нельзя.
+    """
+    from app import telegram_bot
+
+    try:
+        await db.rollback()
+        link = (await db.execute(select(TelegramLink).where(TelegramLink.user_id == user.id))).scalar_one_or_none()
+        if link is None:
+            return
+        await telegram_bot.send_message(
+            link.chat_id,
+            "⚠️ Утренняя сводка сегодня не собралась — это ошибка, а не пустой день. "
+            "Что запланировано, видно в «Активности».",
+        )
+    except Exception:
+        logger.exception("Не удалось сообщить о несобранной сводке пользователю %s", user.id)
+
+
 async def _tick() -> None:
     async with async_session() as db:
         users = (
@@ -311,6 +373,7 @@ async def _tick() -> None:
                     logger.info("Утренняя сводка отправлена пользователю %s", user.id)
             except Exception:
                 logger.exception("Не удалось отправить сводку пользователю %s", user.id)
+                await _report_failure(db, user)
 
 
 async def run_worker() -> None:

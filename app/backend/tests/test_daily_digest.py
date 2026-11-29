@@ -482,3 +482,169 @@ class TestСтрокаСамопроверки:
 
 async def _none():
     return []
+
+
+class TestСобытиеБезВремени:
+    """Случай 29.11.2026: событие «29 ноября» в сводку 29-го не попало.
+
+    В анонсе была только дата. Такое событие лежит в базе полуночью по
+    месту, а хранится в UTC — то есть ВЧЕРАШНИМИ 23:00. Сводка сверяла
+    «сегодня» с началом этой строки и относила событие ко вчера; а дойди
+    оно до сегодняшней — спрятала бы как «прошедшее в 00:00». Старые
+    тесты этого не видели: клали время с местным смещением, каким его в
+    базе не бывает.
+    """
+
+    @staticmethod
+    def _midnight_utc(base, days=0) -> str:
+        local = base.now_local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=days)
+        return local.astimezone(timezone.utc).isoformat()
+
+    async def test_сегодняшнее_попадает_и_без_нулей(self, base, db_session, test_user):
+        at = self._midnight_utc(base)
+        assert not at.startswith(base.now_local.date().isoformat()), "в UTC это ещё вчера — в этом и был случай"
+        await base.event_note("День открытых дверей", datetime.fromisoformat(at))
+
+        text, keyboard = await daily_digest.build_digest(db_session, test_user)
+
+        assert "📌 День открытых дверей — Письмо" in text
+        assert "00:00" not in text
+        assert len(keyboard) == 1
+
+    async def test_завтрашнее_ждёт_завтрашней_сводки(self, base, db_session, test_user):
+        """В UTC оно «сегодня в 23:00» — но это завтрашний день целиком, и
+        в «завтра рано утром» ему тоже не место: завтрашняя сводка успеет."""
+        await base.event_note("Ярмарка", datetime.fromisoformat(self._midnight_utc(base, days=1)))
+
+        assert await daily_digest.build_digest(db_session, test_user) is None
+
+    async def test_кнопка_не_актуально_убирает_его(self, base, db_session, test_user):
+        item = await base.event_note("День открытых дверей", datetime.fromisoformat(self._midnight_utc(base)))
+
+        _, keyboard = await daily_digest.build_digest(db_session, test_user)
+        data = next(b["callback_data"] for b in keyboard[0] if "callback_data" in b)
+        await daily_digest.handle_callback(db_session, test_user.id, data)
+
+        await db_session.refresh(item)
+        assert "detected_events" not in item.properties
+
+
+class TestВидыЗаписей:
+    """Случай 29.11.2026: сводка не приходила месяц.
+
+    Развилка в оформлении была «напоминание / всё остальное», а «всё
+    остальное» считалось распознанным событием с item_id. Появились
+    приёмы рутин и сроки документов — уведомления без item_id, — и
+    KeyError ронял сводку целиком, каждое утро, у всех, у кого есть
+    рутина на сегодня.
+    """
+
+    async def _dose(self, db_session, user, base, title="Капли коту", hour=20):
+        n = Notification(
+            user_id=user.id, type="routine_dose", title=title, body="",
+            payload={"dose_id": "d1", "item_id": str(uuid.uuid4())},
+            trigger_at=base.now_local.replace(hour=hour).astimezone(timezone.utc),
+        )
+        db_session.add(n)
+        await db_session.commit()
+        return n
+
+    async def test_приём_рутины_не_роняет_сводку_и_в_неё_не_попадает(self, base, db_session, test_user):
+        """Рутины — отдельно, сводка — отдельно: у приёма свой пинг в свой
+        час и свои кнопки."""
+        await base.reminder("Позвонить в клинику")
+        dose = await self._dose(db_session, test_user, base)
+
+        text, keyboard = await daily_digest.build_digest(db_session, test_user)
+
+        assert "Позвонить в клинику" in text
+        assert "Капли коту" not in text
+        assert str(dose.id) not in str(keyboard)
+        assert len(keyboard) == 1
+
+    async def test_одни_приёмы_сводку_не_вызывают(self, base, db_session, test_user):
+        await self._dose(db_session, test_user, base)
+
+        assert await daily_digest.build_digest(db_session, test_user) is None
+
+    async def test_ранний_завтрашний_приём_тоже_не_в_сводке(self, base, db_session, test_user):
+        test_user.digest_time = "09:00"
+        n = Notification(
+            user_id=test_user.id, type="routine_dose", title="Утренние капли", body="",
+            payload={"dose_id": "d2", "item_id": str(uuid.uuid4())},
+            trigger_at=(base.now_local + timedelta(days=1)).replace(hour=8).astimezone(timezone.utc),
+        )
+        db_session.add(n)
+        await db_session.commit()
+
+        assert await daily_digest.build_digest(db_session, test_user) is None
+
+    async def test_срок_документа_закрывается_как_напоминание(self, base, db_session, test_user):
+        n = Notification(
+            user_id=test_user.id, type="document_expiry", title="Срок истекает 10.12.2026: Сервисная книжка",
+            body="", payload={"expires_on": "2026-12-10"},
+            trigger_at=base.today_local.astimezone(timezone.utc),
+        )
+        db_session.add(n)
+        await db_session.commit()
+
+        text, keyboard = await daily_digest.build_digest(db_session, test_user)
+
+        assert "Сервисная книжка" in text
+        assert keyboard[0][0]["callback_data"] == f"dg:r:{n.id}"
+
+    async def test_непонятная_запись_не_отнимает_остальное(self, base):
+        """Вид записи, которого сводка не знает, — не повод не прислать
+        ничего. Но и молча пропасть он не должен."""
+        today = base.now_local.date().isoformat()
+        at = base.today_local.astimezone(timezone.utc).isoformat()
+        agenda = {"today": today, "entries": [
+            {"at": at, "день": today, "kind": "что-то новое", "title": "Без опознавательных знаков"},
+            {"at": at, "день": today, "kind": "напоминание", "title": "Обычное", "reminder_id": str(uuid.uuid4())},
+        ]}
+
+        text, keyboard = daily_digest._format(agenda, "Europe/Warsaw", now=base.now_local.astimezone(timezone.utc))
+
+        assert "Обычное" in text
+        assert "не показано из-за ошибки" in text
+        assert len(keyboard) == 1
+
+
+class TestСводкаНеСобралась:
+    async def test_человеку_говорят_что_это_ошибка_а_не_пустой_день(self, base, db_session, test_user, monkeypatch):
+        """Тишина у сводки значит «на сегодня ничего». Упавшая сводка
+        выглядела так же — месяц подряд, и заметили её по пропущенному
+        событию, а не по ошибке в логе."""
+        import contextlib
+
+        from app import telegram_bot
+        from app.models import TelegramLink
+
+        db_session.add(TelegramLink(user_id=test_user.id, chat_id=424242, space_id=base.space.id))
+        test_user.digest_time = base.now_local.strftime("%H:%M")
+        test_user.digest_sent_on = None
+        await db_session.commit()
+
+        async def broken(db, user):
+            raise KeyError("item_id")
+
+        sent: list = []
+
+        async def fake_send(chat_id, text, reply_markup=None, **kw):
+            sent.append((chat_id, text))
+            return 1
+
+        @contextlib.asynccontextmanager
+        async def same_session():
+            yield db_session
+
+        monkeypatch.setattr(daily_digest, "build_digest", broken)
+        monkeypatch.setattr(telegram_bot, "send_message", fake_send)
+        monkeypatch.setattr(daily_digest, "async_session", same_session)
+
+        await daily_digest._tick()
+        await daily_digest._tick()  # и не каждую минуту
+
+        assert len(sent) == 1
+        assert sent[0][0] == 424242
+        assert "не собралась" in sent[0][1]

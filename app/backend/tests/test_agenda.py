@@ -344,6 +344,35 @@ class TestДубли:
         assert by_title["Marsz Kejterka"]["уже_прошло"] is True
         assert "уже_прошло" not in by_title["Завтрашнее"], "будущее не помечаем"
 
+    async def test_событие_без_времени_идёт_весь_день(self, base):
+        """Случай 29.11: событие «29 ноября» без часа лежит полуночью по
+        месту — в UTC это вчерашние 23:00. Дата из «at» врёт на день, а
+        через минуту после полуночи оно уже числилось «прошедшим»."""
+        from zoneinfo import ZoneInfo
+
+        today = datetime.now(ZoneInfo("Europe/Warsaw")).replace(hour=0, minute=0, second=0, microsecond=0)
+        await base.note_with_events([{"at": today.astimezone(timezone.utc).isoformat(), "title": "День открытых дверей"}])
+
+        entry = (await agenda.handle(base.ctx, {}))["entries"][0]
+
+        assert entry["день"] == today.date().isoformat()
+        assert entry["весь_день"] is True
+        assert "уже_прошло" not in entry
+
+    async def test_напоминание_на_полночь_остаётся_полночью(self, base):
+        """Полночь — признак «без времени» только у распознанного: у
+        напоминания это честное время, которое поставил человек."""
+        from zoneinfo import ZoneInfo
+
+        today = datetime.now(ZoneInfo("Europe/Warsaw")).replace(hour=0, minute=0, second=0, microsecond=0)
+        await base.reminder("Ровно в полночь", today.astimezone(timezone.utc).isoformat())
+
+        entry = (await agenda.handle(base.ctx, {}))["entries"][0]
+
+        assert entry["день"] == today.date().isoformat()
+        assert "весь_день" not in entry
+        assert entry["уже_прошло"] is True
+
     async def test_прошедшее_всё_ещё_в_ответе(self, base):
         """«Что у меня было сегодня» — законный вопрос."""
         await base.note_with_events([{"at": _earlier_today_local(), "title": "Утренний приём"}])
