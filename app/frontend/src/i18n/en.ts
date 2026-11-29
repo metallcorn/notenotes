@@ -288,4 +288,8 @@ export const en: Record<MessageKey, string> = {
   "chart.unlink": "Remove chart (the table itself stays)",
   "chart.openTable": "Open table",
   "chart.untitled": "Untitled",
+  "zoom.title": "Content size",
+  "zoom.smaller": "Smaller",
+  "zoom.larger": "Larger",
+  "zoom.reset": "Back to normal size",
 };

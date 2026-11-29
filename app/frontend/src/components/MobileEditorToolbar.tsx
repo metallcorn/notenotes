@@ -1,6 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import { useState, type ComponentProps } from "react";
-import { Bold, Image as ImageIcon, List, ListChecks, Mic, Plus, Sparkles, X } from "lucide-react";
+import { Bold, Heading, Image as ImageIcon, List, ListChecks, Mic, Plus, Sparkles, X } from "lucide-react";
 import { useKeyboardInset } from "../lib/useKeyboardInset";
 import EditorToolbar from "./EditorToolbar";
 import Spinner from "./Spinner";
@@ -37,7 +37,7 @@ export default function MobileEditorToolbar(props: ComponentProps<typeof EditorT
     </button>
   );
 
-  // «Aa»: обычный текст → заголовок 2 → заголовок 3 → обычный текст.
+  // «H»: обычный текст → заголовок 2 → заголовок 3 → обычный текст.
   const cycleHeading = (e: Editor) => {
     if (e.isActive("heading", { level: 2 })) e.chain().focus().toggleHeading({ level: 3 }).run();
     else if (e.isActive("heading", { level: 3 })) e.chain().focus().setParagraph().run();
@@ -59,7 +59,10 @@ export default function MobileEditorToolbar(props: ComponentProps<typeof EditorT
       <div className="pointer-events-auto flex h-14 items-center gap-0.5 rounded-2xl bg-nav px-1.5 shadow-nav">
         {onOpenAssistant &&
           btn("Ассистент", onOpenAssistant, aiLoading ? <Spinner size={16} /> : <Sparkles size={18} strokeWidth={2.4} />, { tone: "brand" })}
-        {btn("Заголовок", () => cycleHeading(editor), <span className="text-base font-extrabold">Aa</span>, {
+        {/* Значок «H», а не «Aa»: «Aa» теперь в шапке заметки и значит
+            размер содержимого — два одинаковых значка с разным смыслом на
+            одном экране путали бы. */}
+        {btn("Заголовок", () => cycleHeading(editor), <Heading size={20} strokeWidth={2.6} />, {
           active: editor.isActive("heading"),
         })}
         {btn("Жирный", () => editor.chain().focus().toggleBold().run(), <Bold size={18} strokeWidth={2.6} />, {

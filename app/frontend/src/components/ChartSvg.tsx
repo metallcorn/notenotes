@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import type { TableDetail } from "../api/types";
 import { t } from "../i18n";
 import {
@@ -14,16 +14,47 @@ import {
 } from "../lib/chartData";
 
 // Отрисовка графика голым SVG — четыре простых вида не стоят библиотеки
-// на сотни килобайт в бандле. viewBox фиксированный, ширина 100%: тот же
-// график читается и на телефоне, и в широкой заметке.
-const W = 640;
-const H = 300;
+// на сотни килобайт в бандле.
+//
+// Ширина viewBox — это реальная ширина карточки, а не константа. С
+// фиксированными 640 единицами график на телефоне сжимался вдвое вместе с
+// подписями (11px превращались в шесть), а масштаб содержимого его не
+// увеличивал вовсе: карточка под zoom занимает ту же ширину. Теперь единица
+// SVG равна пикселю карточки: подписи всегда читаемого размера и растут
+// вместе с масштабом содержимого (под zoom ширина вёрстки карточки меньше,
+// и те же 11 единиц рисуются крупнее).
+const DEFAULT_W = 640;
+const MIN_W = 280;
+const MAX_W = 960;
 const ML = 52;
 const MR = 16;
 const MT = 12;
 const MB = 34;
-const PLOT_W = W - ML - MR;
-const PLOT_H = H - MT - MB;
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+function useLayoutWidth(): [(el: HTMLDivElement | null) => void, number] {
+  // Узел в состоянии, а не в useRef: обёртка графика появляется не сразу
+  // (пока в таблице нет чисел, рисуется «нет данных»), и эффекту нужно
+  // перезапуститься, когда она наконец смонтирована.
+  const [el, setEl] = useState<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(DEFAULT_W);
+  useLayoutEffect(() => {
+    if (!el) return;
+    const measure = () => {
+      // clientWidth, а не getBoundingClientRect: нужна ширина вёрстки (до
+      // zoom), а не видимая. В jsdom она 0 — остаётся ширина по умолчанию.
+      const w = el.clientWidth;
+      if (w > 0) setWidth((prev) => (Math.abs(prev - w) < 1 ? prev : w));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [el]);
+  return [setEl, width];
+}
 
 function pad(min: number, max: number, ratio = 0.05): [number, number] {
   if (min === max) {
@@ -52,16 +83,19 @@ function yDomain(data: ChartData, includeZero: boolean): [number, number] {
   return includeZero ? [Math.min(lo, 0) === 0 ? 0 : lo, hi] : [lo, hi];
 }
 
-function xTicks(data: ChartData, [x0, x1]: [number, number]): number[] {
+// `room` — сколько подписей помещается по ширине: на узкой карточке восемь
+// дат подряд сливаются в кашу.
+function xTicks(data: ChartData, [x0, x1]: [number, number], room: number): number[] {
   if (data.xKind === "category") {
-    const step = Math.ceil(data.categories.length / 8);
+    const step = Math.ceil(data.categories.length / Math.min(8, room));
     return data.categories.map((_, i) => i).filter((i) => i % step === 0);
   }
-  if (data.xKind === "number") return niceTicks(x0, x1, 6);
+  if (data.xKind === "number") return niceTicks(x0, x1, Math.min(6, room));
   const distinct = [...new Set(data.series.flatMap((s) => s.points.map((p) => p.x)))].sort((a, b) => a - b);
-  if (distinct.length <= 7) return distinct;
-  const step = (distinct.length - 1) / 6;
-  return Array.from({ length: 7 }, (_, i) => distinct[Math.round(i * step)]);
+  const max = Math.min(7, room);
+  if (distinct.length <= max) return distinct;
+  const step = (distinct.length - 1) / (max - 1);
+  return Array.from({ length: max }, (_, i) => distinct[Math.round(i * step)]);
 }
 
 function Legend({ series }: { series: Series[] }) {
@@ -80,15 +114,21 @@ function Legend({ series }: { series: Series[] }) {
 
 function Cartesian({ table, spec }: { table: TableDetail; spec: ChartSpec }) {
   const data = useMemo(() => buildSeries(table, spec, { categorical: spec.kind === "bar" }), [table, spec]);
+  const [boxRef, boxWidth] = useLayoutWidth();
   const hasPoints = data.series.some((s) => s.points.length > 0);
   if (!hasPoints) return <p className="py-6 text-center text-sm text-subtle">{t("chart.noData")}</p>;
+
+  const W = clamp(Math.round(boxWidth), MIN_W, MAX_W);
+  const H = Math.round(clamp(W * 0.47, 190, 320));
+  const PLOT_W = W - ML - MR;
+  const PLOT_H = H - MT - MB;
 
   const [x0, x1] = xDomain(data);
   const [y0, y1] = yDomain(data, spec.kind === "bar");
   const sx = (v: number) => ML + ((v - x0) / (x1 - x0)) * PLOT_W;
   const sy = (v: number) => MT + (1 - (v - y0) / (y1 - y0)) * PLOT_H;
   const yTicks = niceTicks(y0, y1, 5);
-  const xs = xTicks(data, [x0, x1]);
+  const xs = xTicks(data, [x0, x1], clamp(Math.floor(PLOT_W / 72), 2, 8));
 
   const sizes = data.series.flatMap((s) => s.points.map((p) => p.size ?? 0));
   const maxSize = Math.max(...sizes, 0);
@@ -98,7 +138,7 @@ function Cartesian({ table, spec }: { table: TableDetail; spec: ChartSpec }) {
   const barWidth = groupWidth / Math.max(data.series.length, 1);
 
   return (
-    <>
+    <div ref={boxRef}>
       <svg viewBox={`0 0 ${W} ${H}`} className="block w-full" role="img" aria-label={spec.title || t("chart.title")}>
         <g className="text-subtle" fill="currentColor" fontSize="11">
           {yTicks.map((v) => (
@@ -158,7 +198,7 @@ function Cartesian({ table, spec }: { table: TableDetail; spec: ChartSpec }) {
         })}
       </svg>
       <Legend series={data.series} />
-    </>
+    </div>
   );
 }
 

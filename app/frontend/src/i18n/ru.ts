@@ -289,6 +289,10 @@ export const ru = {
   "chart.unlink": "Убрать график (сама таблица не удалится)",
   "chart.openTable": "Открыть таблицу",
   "chart.untitled": "Без названия",
+  "zoom.title": "Размер содержимого",
+  "zoom.smaller": "Мельче",
+  "zoom.larger": "Крупнее",
+  "zoom.reset": "Вернуть обычный размер",
 } as const;
 
 export type MessageKey = keyof typeof ru;

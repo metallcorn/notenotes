@@ -116,6 +116,8 @@ asyncio.run(main())
 PY
 
 echo "==> Прогоняем Playwright"
+# Аргументы скрипта уходят в playwright как есть — чтобы гонять один файл,
+# пока его пишешь: scripts/e2e-test.sh content-zoom
 # Версия образа ДОЛЖНА совпадать с версией @playwright/test в package.json
 # (закреплена там без ^ ровно поэтому) — иначе браузер внутри образа не
 # совпадает с версией, под которую собран тестовый раннер, и всё падает
@@ -127,6 +129,6 @@ sudo docker run --rm \
   -e BASE_URL="http://${CONTAINER_NAME}:8000" \
   -e CI=1 \
   mcr.microsoft.com/playwright:v1.62.1-noble \
-  sh -c "npm install --silent && npx playwright test"
+  sh -c 'npm install --silent && npx playwright test "$@"' -- "$@"
 
 echo "==> Playwright прошёл"

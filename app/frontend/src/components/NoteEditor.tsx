@@ -12,7 +12,7 @@ import TableHeader from "@tiptap/extension-table-header";
 import { createLowlight, common } from "lowlight";
 import { Markdown } from "tiptap-markdown";
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, RefObject } from "react";
+import type { ChangeEvent, CSSProperties, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { AlarmClock, Archive, ArrowRight, ChevronDown, ChevronLeft, Code2, Download, Eye, FileText, Globe, History, Lock, MoreVertical, Palette, Pencil, Pin, PinOff, Smile, Sparkles, Tag as TagIcon, Trash2, Users, WifiOff } from "lucide-react";
 import { ApiError } from "../api/client";
@@ -24,6 +24,7 @@ import { tagColor } from "../lib/tagColor";
 import { PHONE_QUERY, useMediaQuery } from "../lib/useMediaQuery";
 import { takePendingNoteAction } from "../lib/pendingNoteAction";
 import { uiStorage, type ContentWidth } from "../lib/storage";
+import { useContentScale, useScaleScrollAnchor, useZoomGestures } from "../lib/contentScale";
 import { useNoteAutosave } from "../lib/useNoteAutosave";
 import TableOfContentsPanel from "./TableOfContentsPanel";
 import { useVersionCheck } from "../lib/useVersionCheck";
@@ -52,6 +53,7 @@ import {
 import VersionHistoryPanel from "./VersionHistoryPanel";
 import EditorToolbar from "./EditorToolbar";
 import MobileEditorToolbar from "./MobileEditorToolbar";
+import ContentScaleButton, { ContentScaleBadge } from "./ContentScaleControl";
 import NoteLookSheet from "./NoteLookSheet";
 import AiMenu, { type AiAction } from "./AiMenu";
 import ImageToolbar from "./ImageToolbar";
@@ -430,6 +432,11 @@ export default function NoteEditor({
   const [assistantRange, setAssistantRange] = useState<{ from: number; to: number } | null>(null);
   const [assistantSelectionText, setAssistantSelectionText] = useState<string | null>(null);
   const [contentWidth, setContentWidth] = useState<ContentWidth>(() => uiStorage.getContentWidth());
+  // Масштаб содержимого (lib/contentScale.ts): крупнее или мельче становится
+  // только тело заметки, шапка и панели остаются как были.
+  const contentScale = useContentScale();
+  const zoomGestureActive = useZoomGestures(scrollRef, !!item);
+  useScaleScrollAnchor(scrollRef, contentScale);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -1821,6 +1828,7 @@ export default function NoteEditor({
               })}
             </div>
             <div className="ml-1 flex items-center gap-0.5 rounded-xl bg-surface p-0.5 shadow-card">
+            <ContentScaleButton variant="pill" />
             <div className="relative">
               <button
                 onClick={() => setShowColorPicker((v) => !v)}
@@ -1897,6 +1905,10 @@ export default function NoteEditor({
             </button>
             </div>
           </div>
+          {/* Телефон: «Aa» рядом с «⋯» — размер содержимого без отдельной
+              строки на экране. На планшете и компе та же кнопка стоит
+              первой в плашке действий выше. */}
+          {isPhone && <ContentScaleButton />}
           <button
             ref={mobileActionsButtonRef}
             onClick={() => setShowMobileActions((v) => !v)}
@@ -2087,7 +2099,12 @@ export default function NoteEditor({
               const next = e.currentTarget.scrollTop > Math.max(limit, 40);
               if (next !== headCollapsed) setHeadCollapsed(next);
             }}
-            className={`relative min-h-0 flex-1 overflow-y-auto p-4 ${mode !== "raw" ? "pb-[50vh]" : ""}`}
+            className={`relative min-h-0 flex-1 touch-pan-x touch-pan-y overflow-y-auto p-4 ${mode !== "raw" ? "pb-[50vh]" : ""}`}
+            // --content-scale читают карточки внутри заметки (index.css, блок
+            // «Масштаб содержимого»). touch-pan-*: прокрутка пальцем остаётся,
+            // а щипок браузер отдаёт нам — useZoomGestures меняет им размер
+            // содержимого, а не всей страницы.
+            style={{ "--content-scale": contentScale } as CSSProperties}
             onMouseDown={(e) => {
               // Реальный найденный баг: EditorContent рендерит собственную
               // обёртку с классом .tiptap, а ВНУТРИ неё — настоящий
@@ -2208,19 +2225,25 @@ export default function NoteEditor({
                 <div className="h-4 w-3/5 animate-pulse rounded bg-muted-active" />
               </div>
             )}
+            {/* Размер шрифта — на обёртке, не в CSS-правиле .tiptap: тот же
+                класс TipTap вешает и на вложенный узел ProseMirror, и
+                относительный размер перемножился бы сам на себя. */}
             <EditorContent
               editor={editor}
               className={`tiptap ${widthClass} ${mode === "raw" ? "hidden" : ""}`}
+              style={contentScale === 1 ? undefined : { fontSize: `${contentScale}em` }}
             />
             {mode === "raw" && (
               <textarea
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
                 className="h-full w-full resize-none font-mono text-sm outline-none"
+                style={contentScale === 1 ? undefined : { fontSize: `${0.875 * contentScale}rem` }}
                 placeholder="Текст в Markdown…"
               />
             )}
           </div>
+          <ContentScaleBadge visible={zoomGestureActive} />
           {/* Режим чтения на телефоне (макет «Заметка: чтение», 21.10):
               панель форматирования спрятана, править — плавающей кнопкой,
               рядом — фиолетовая «спросить ассистента про эту заметку». */}

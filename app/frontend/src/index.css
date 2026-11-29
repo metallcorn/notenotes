@@ -199,6 +199,35 @@ body {
   margin: 0.5em 0;
 }
 
+/* Масштаб содержимого (lib/contentScale.ts). Текст заметки крупнеет размером
+   шрифта на обёртке редактора — заголовки и отступы здесь в em и тянутся за
+   ним сами. Карточки внутри заметки свёрстаны в rem и px (Tailwind), размер
+   шрифта их не трогает, поэтому им — zoom: карточка целиком становится
+   крупнее и при этом занимает ту же ширину колонки, ничего не разъезжается.
+   Редактируемому тексту zoom не даём намеренно: ProseMirror считает позицию
+   курсора по координатам, и под zoom это в разных браузерах расходится.
+   font-size: 1rem — карточка не должна ещё и унаследовать увеличенный шрифт,
+   иначе всё, что в ней задано в em, выросло бы дважды. */
+.tiptap .react-renderer.node-tableEmbed,
+.tiptap .react-renderer.node-chartEmbed,
+.tiptap .react-renderer.node-documentAttachment,
+.tiptap .react-renderer.node-ticketAttachment,
+.tiptap .react-renderer.node-delivery,
+.tiptap .react-renderer.node-urlCheck,
+.tiptap .react-renderer.node-imageOcrResult,
+.tiptap .react-renderer.node-linkPreview,
+.tiptap .react-renderer.node-uploadPlaceholder,
+.content-zoom {
+  zoom: var(--content-scale, 1);
+  font-size: 1rem;
+}
+
+/* Полноэкранный просмотрщик, открытый из карточки, — уже интерфейс, а не
+   содержимое: возвращаем ему обычный размер (zoom вложенных перемножается). */
+.content-unzoom {
+  zoom: calc(1 / var(--content-scale, 1));
+}
+
 /* Tailwind preflight (@tailwind base) намеренно сбрасывает нативные стили
    заголовков/списков/цитат браузера — иначе H1/список/цитата в редакторе
    структурно создавались правильно (toggleHeading и т.д. реально меняли

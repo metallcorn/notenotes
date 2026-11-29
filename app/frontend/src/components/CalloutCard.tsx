@@ -91,14 +91,14 @@ export default function CalloutCard({ node, updateAttributes }: NodeViewProps) {
             onChange={(e) => updateAttributes({ title: e.target.value })}
             placeholder="Заголовок спойлера"
             contentEditable={false}
-            className="min-w-0 flex-1 bg-transparent text-sm font-medium text-secondary outline-none placeholder:text-subtle"
+            className="min-w-0 flex-1 bg-transparent text-[0.875em] font-medium text-secondary outline-none placeholder:text-subtle"
           />
         ) : (
-          <span className={`text-sm font-medium ${style.icon}`}>{style.label}</span>
+          <span className={`text-[0.875em] font-medium ${style.icon}`}>{style.label}</span>
         )}
       </div>
       <NodeViewContent
-        className={`px-3 pb-2.5 pt-0.5 text-sm [&>:first-child]:mt-0 [&>:last-child]:mb-0 ${isSpoiler && !open ? "hidden" : ""}`}
+        className={`px-3 pb-2.5 pt-0.5 text-[0.875em] [&>:first-child]:mt-0 [&>:last-child]:mb-0 ${isSpoiler && !open ? "hidden" : ""}`}
       />
     </NodeViewWrapper>
   );

@@ -66,6 +66,12 @@ export const uiStorage = {
   getContentWidth: (): ContentWidth => read<ContentWidth>("contentWidth", "narrow"),
   setContentWidth: (v: ContentWidth): void => write("contentWidth", v),
 
+  // Масштаб содержимого (1 = 100%) — тоже настройка устройства: на планшете
+  // крупнее, на телефоне как есть. Читать через lib/contentScale.ts, не
+  // напрямую: там шаги шкалы и подписка для всех, кто рисует содержимое.
+  getContentScale: (): number => read<number>("contentScale", 1),
+  setContentScale: (v: number): void => write("contentScale", v),
+
   // Тот же переключатель ширины, что у заметок, но отдельная настройка —
   // ширина чата с ассистентом не обязана совпадать с шириной заметок.
   getChatContentWidth: (): ContentWidth => read<ContentWidth>("chatContentWidth", "narrow"),

@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { ChevronLeft, Download, Trash2 } from "lucide-react";
 import { useDeleteItem, useTable, useUpdateItem } from "../api/hooks";
 import { t } from "../i18n";
+import { useContentScale, useZoomGestures } from "../lib/contentScale";
 import ConfirmDialog from "./ConfirmDialog";
+import ContentScaleButton, { ContentScaleBadge } from "./ContentScaleControl";
 import Spinner from "./Spinner";
 import TableGrid from "./TableGrid";
 
@@ -23,6 +25,12 @@ export default function TableEditor({
   const [title, setTitle] = useState("");
   const [syncedId, setSyncedId] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+
+  // Тот же масштаб содержимого, что у заметок: крупнее становится сетка,
+  // шапка с кнопками — нет.
+  const gridScrollRef = useRef<HTMLDivElement>(null);
+  const contentScale = useContentScale();
+  const zoomGestureActive = useZoomGestures(gridScrollRef, !!table);
 
   useEffect(() => {
     if (table && syncedId !== table.id) {
@@ -68,6 +76,7 @@ export default function TableEditor({
           placeholder="Название таблицы"
           className="order-last mt-1 w-full min-w-0 border-none bg-transparent px-2 text-[28px] font-extrabold leading-tight tracking-tight text-primary outline-none placeholder:text-subtle lg:order-none lg:mt-0 lg:w-auto lg:flex-1 lg:truncate lg:px-0 lg:text-xl"
         />
+        <ContentScaleButton />
         <a
           href={`/api/tables/${table.id}/export.csv`}
           title="Экспорт в CSV"
@@ -86,8 +95,17 @@ export default function TableEditor({
           <Trash2 size={16} className="hidden lg:block" />
         </button>
       </div>
-      <div className="min-h-0 flex-1 overflow-auto p-3 lg:pt-3">
-        <TableGrid tableId={itemId} />
+      <div className="relative min-h-0 flex-1">
+        <ContentScaleBadge visible={zoomGestureActive} />
+        <div
+          ref={gridScrollRef}
+          className="h-full touch-pan-x touch-pan-y overflow-auto p-3 lg:pt-3"
+          style={{ "--content-scale": contentScale } as CSSProperties}
+        >
+          <div className="content-zoom">
+            <TableGrid tableId={itemId} />
+          </div>
+        </div>
       </div>
 
       {confirmingDelete && (

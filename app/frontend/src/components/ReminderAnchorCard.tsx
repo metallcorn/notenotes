@@ -46,7 +46,7 @@ export default function ReminderAnchorCard({ node }: NodeViewProps) {
     // пойманный до деплоя при переходе с renderHTML на NodeView).
     <NodeViewWrapper as="span" className="inline-block align-middle" data-reminder-id={notificationId} title={tooltip}>
       <span
-        className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs ${colorClass} ${resolved ? "line-through opacity-70" : ""}`}
+        className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[0.75em] ${colorClass} ${resolved ? "line-through opacity-70" : ""}`}
       >
         <Icon size={11} />
         {title || "Напоминание"}

@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { create } from "./helpers";
 
 // Телефон: на узком экране кнопки, не влезшие в строку, оказывались за
 // правым краем без возможности до них доскроллить (жалоба 21.10: «верхняя
@@ -48,38 +49,6 @@ async function unreachableControls(page: Page): Promise<string[]> {
 async function check(page: Page, screen: string) {
   await page.screenshot({ path: `test-results/mobile-${screen}.png` });
   expect.soft(await unreachableControls(page), `экран «${screen}»`).toEqual([]);
-}
-
-// Создание на телефоне — через «+» нижней панели (шторка «Создать»), на
-// десктопе — кнопки в шапке списка. Один помощник на оба случая.
-async function create(page: Page, title: "Новая заметка" | "Новый список" | "Новая таблица") {
-  // После goto приложение может открыться сразу в редакторе последней
-  // заметки — там нижней панели нет; возвращаемся к списку и пробуем снова.
-  await expect(async () => {
-    const sheet = page.getByRole("dialog", { name: "Создать" });
-    const plus = page.locator('[title="Создать"]:visible');
-    if ((await sheet.count()) || (await plus.count())) {
-      if (!(await sheet.count())) await plus.first().click();
-      await expect(sheet).toBeVisible();
-      // Шторка выезжает снизу 0.26 с — WebKit считает кнопку нестабильной,
-      // пока идёт анимация, и клик не проходит.
-      await page.waitForTimeout(400);
-      // На планшетной ширине за шторкой видны и кнопки шапки списка с теми
-      // же title — ищем только внутри шторки.
-      await sheet.locator(`[title="${title}"]`).click({ timeout: 5000 });
-      return;
-    }
-    const header =
-      title === "Новая заметка"
-        ? page.getByRole("button", { name: "+ Заметка" })
-        : page.locator(`[title="${title}"]:visible`).first();
-    if (await header.isVisible()) {
-      await header.click({ timeout: 3000 });
-      return;
-    }
-    await page.locator("button:visible:has(svg.lucide-chevron-left)").first().click({ timeout: 1500 });
-    throw new Error("ещё не на списке");
-  }).toPass({ timeout: 20_000 });
 }
 
 // Навигация после редизайна 22.10: на телефоне Главная → папки спейса →

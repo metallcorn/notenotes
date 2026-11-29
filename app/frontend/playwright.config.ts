@@ -30,11 +30,14 @@ export default defineConfig({
       dependencies: ["setup"],
       testIgnore: /mobile\.spec\.ts/,
     },
+    // content-zoom.spec.ts идёт во всех трёх проектах: масштаб содержимого
+    // держится на CSS zoom и касаниях, а это как раз то, в чём Chrome и
+    // Safari расходятся.
     {
       // Узкий Android (360px) — самый тесный из реальных экранов семьи;
       // что влезло сюда, влезет и в iPhone.
       name: "mobile",
-      testMatch: /mobile\.spec\.ts/,
+      testMatch: /(mobile|content-zoom)\.spec\.ts/,
       use: {
         ...devices["Pixel 7"],
         viewport: { width: 360, height: 780 },
@@ -45,7 +48,7 @@ export default defineConfig({
     {
       // Safari на iPhone — другой движок со своими правилами прокрутки.
       name: "mobile-webkit",
-      testMatch: /mobile\.spec\.ts/,
+      testMatch: /(mobile|content-zoom)\.spec\.ts/,
       use: { ...devices["iPhone 13"], storageState: "e2e/.auth/user.json" },
       dependencies: ["setup"],
     },
