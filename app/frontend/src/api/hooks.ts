@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { api } from "./client";
 import type { EncryptedField } from "../lib/vaultCrypto";
+import type { PlayerSettings } from "../lib/player";
 import {
   createVerifier,
   decryptField,
@@ -702,6 +703,7 @@ export function useUpdateItem() {
       icon?: string | null;
       color?: string | null;
       pinned?: boolean;
+      player?: PlayerSettings | null;
     }) => {
       const cached = qc.getQueryData<Item>(["item", id]);
       const key = cached ? getVaultKey(cached.space_id) : undefined;

@@ -72,6 +72,11 @@ export const uiStorage = {
   getContentScale: (): number => read<number>("contentScale", 1),
   setContentScale: (v: number): void => write("contentScale", v),
 
+  // Полный экран (components/ReaderMode.tsx): подсказка «тап — показать
+  // кнопки» нужна, пока человек сам ни разу их не вызвал.
+  getReaderHintSeen: (): boolean => read<boolean>("readerHintSeen", false),
+  setReaderHintSeen: (v: boolean): void => write("readerHintSeen", v),
+
   // Тот же переключатель ширины, что у заметок, но отдельная настройка —
   // ширина чата с ассистентом не обязана совпадать с шириной заметок.
   getChatContentWidth: (): ContentWidth => read<ContentWidth>("chatContentWidth", "narrow"),

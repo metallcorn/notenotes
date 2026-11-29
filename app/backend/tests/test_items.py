@@ -454,3 +454,88 @@ async def test_item_backlinks_requires_access_to_target_item(auth_client, _clien
 
     r = await client.get(f"/api/items/{item_id}/backlinks")
     assert r.status_code == 404
+
+
+# --- плеер: автопрокрутка в полноэкранном режиме ---------------------------
+
+
+async def test_player_settings_roundtrip_and_reset(auth_client):
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+    assert r.json()["player"] is None
+
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220}})
+    assert r.status_code == 200
+    assert r.json()["player"] == {"intro": 15, "duration": 220}
+
+    # Настройка — не правка текста: версий не добавляет, остальное не трогает.
+    r = await auth_client.get(f"/api/items/{item_id}/versions")
+    assert r.json() == []
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"pinned": True})
+    assert r.json()["player"] == {"intro": 15, "duration": 220}
+
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": None})
+    assert r.status_code == 200 and r.json()["player"] is None
+
+
+async def test_player_settings_validation(auth_client):
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+
+    for bad in (
+        {"intro": -1, "duration": 200},
+        {"intro": 0, "duration": 5},
+        {"intro": 100, "duration": 105},  # на сам текст меньше 10 секунд
+        {"intro": 0, "duration": 99999},
+        {"intro": 0},
+    ):
+        r = await auth_client.patch(f"/api/items/{item_id}", json={"player": bad})
+        assert r.status_code == 422, bad
+
+    r = await auth_client.get(f"/api/items/{item_id}")
+    assert r.json()["player"] is None
+
+
+async def test_player_only_patch_keeps_updated_at(auth_client, db_session):
+    """Скорость подкручивают во время песни — заметка не должна от этого
+    всплывать как «изменённая только что»."""
+    import uuid
+    from datetime import datetime, timezone
+
+    from sqlalchemy import update
+
+    from app.models import Item
+
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+    long_ago = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    await db_session.execute(update(Item).where(Item.id == uuid.UUID(item_id)).values(updated_at=long_ago))
+    await db_session.commit()
+
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 0, "duration": 180}})
+    assert r.status_code == 200
+    assert datetime.fromisoformat(r.json()["updated_at"]) == long_ago
+
+    # Контроль: любая другая правка время обновляет.
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"pinned": True})
+    assert datetime.fromisoformat(r.json()["updated_at"]) > long_ago
+
+
+async def test_broken_player_in_properties_reads_as_unset(auth_client, db_session):
+    import uuid
+
+    from sqlalchemy import update
+
+    from app.models import Item
+
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+    await db_session.execute(update(Item).where(Item.id == uuid.UUID(item_id)).values(properties={"player": {"intro": "x"}}))
+    await db_session.commit()
+
+    r = await auth_client.get(f"/api/items/{item_id}")
+    assert r.status_code == 200 and r.json()["player"] is None

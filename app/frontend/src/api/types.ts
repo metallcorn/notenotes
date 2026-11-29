@@ -1,3 +1,5 @@
+import type { PlayerSettings } from "../lib/player";
+
 export interface User {
   id: string;
   username: string;
@@ -119,6 +121,9 @@ export interface Item {
   icon: string | null;
   color: string | null;
   pinned: boolean;
+  // Настройка плеера (lib/player.ts): вступление и длина песни в секундах.
+  // null — не настраивали, плеер возьмёт умолчания.
+  player?: PlayerSettings | null;
   deleted_at: string | null;
   // Сейф (ТЗ §16.2): для сейфовых заметок title/content на сервере — заглушка
   // "🔒 Зашифровано", реальный текст — здесь, зашифрован (см. vaultCrypto.ts).

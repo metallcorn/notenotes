@@ -1,0 +1,746 @@
+import { useCallback, useEffect, useReducer, useRef, useState, type RefObject } from "react";
+import { Maximize, Minimize, Pause, Play, SkipBack, SlidersHorizontal } from "lucide-react";
+import { t } from "../i18n";
+import { uiStorage } from "../lib/storage";
+import {
+  formatClock,
+  formatCountdown,
+  normalizePlayer,
+  progressDelta,
+  samePlayer,
+  scrollSeconds,
+  stepDuration,
+  stepIntro,
+  timeAt,
+  withIntro,
+  type PlayerSettings,
+} from "../lib/player";
+import ContentScaleButton from "./ContentScaleControl";
+
+// Полный экран и плеер (просьба 29.11: «на репетиции — чтобы видеть текст»).
+// На экране остаётся только заметка; тап показывает кнопки, через три секунды
+// они прячутся сами. Плеер прокручивает текст так, чтобы он доехал до конца
+// к концу песни (арифметика — lib/player.ts).
+//
+// Компонент ничего не знает про редактор: ему дают прокручиваемый контейнер,
+// и он двигает его scrollTop. Поэтому один и тот же режим работает и в
+// заметке (NoteEditor), и на публичной странице (PublicNotePage).
+
+const HIDE_MS = 3000;
+const NOTE_MS = 2600;
+const SAVE_DEBOUNCE_MS = 800;
+// Тап по этим элементам — действие с ними, а не «показать/спрятать кнопки».
+const INTERACTIVE = "a,button,input,textarea,select,summary,label,video,audio,[role=button]";
+
+type Phase = "idle" | "intro" | "play" | "pause" | "done";
+
+type FullscreenDoc = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+type FullscreenEl = HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+
+const nativeFullscreenElement = (): Element | null => {
+  const doc = document as FullscreenDoc;
+  return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+};
+
+/**
+ * Настоящий полный экран браузера — там, где он есть (на iPhone его нет:
+ * режим всё равно работает, просто с адресной строкой). Звать из самого
+ * обработчика клика: браузер разрешает это только по жесту человека.
+ */
+export function requestNativeFullscreen(): void {
+  try {
+    const el = document.documentElement as FullscreenEl;
+    const result = el.requestFullscreen ? el.requestFullscreen() : el.webkitRequestFullscreen?.();
+    // Отказ (встроенный браузер мессенджера, политика страницы) — не ошибка.
+    if (result && typeof result.catch === "function") result.catch(() => {});
+  } catch {
+    // нет так нет
+  }
+}
+
+export function exitNativeFullscreen(): void {
+  try {
+    if (!nativeFullscreenElement()) return;
+    const doc = document as FullscreenDoc;
+    const result = doc.exitFullscreen ? doc.exitFullscreen() : doc.webkitExitFullscreen?.();
+    if (result && typeof result.catch === "function") result.catch(() => {});
+  } catch {
+    // уже вышли
+  }
+}
+
+/** Кнопка входа в полный экран — для шапки заметки и публичной страницы. */
+export function ReaderEnterButton({ variant = "header", onClick }: { variant?: "header" | "pill"; onClick: () => void }) {
+  const pill = variant === "pill";
+  return (
+    <button
+      type="button"
+      title={t("reader.enter")}
+      aria-label={t("reader.enter")}
+      onClick={onClick}
+      className={
+        pill
+          ? "flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] text-secondary hover:bg-muted"
+          : "flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-surface text-primary shadow-card"
+      }
+    >
+      <Maximize size={pill ? 16 : 20} strokeWidth={pill ? 2 : 2.4} />
+    </button>
+  );
+}
+
+// Экран не должен гаснуть, пока руки заняты инструментом.
+function useWakeLock(): void {
+  useEffect(() => {
+    type Sentinel = { release: () => Promise<void> };
+    const wakeLock = (navigator as Navigator & { wakeLock?: { request: (type: "screen") => Promise<Sentinel> } }).wakeLock;
+    if (!wakeLock) return;
+    let sentinel: Sentinel | null = null;
+    let gone = false;
+    const acquire = async () => {
+      try {
+        const next = await wakeLock.request("screen");
+        if (gone) void next.release().catch(() => {});
+        else sentinel = next;
+      } catch {
+        // экономия заряда, вкладка в фоне — живём без блокировки
+      }
+    };
+    void acquire();
+    // Браузер сам отпускает блокировку, когда вкладку сворачивают.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void acquire();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      gone = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      void sentinel?.release().catch(() => {});
+    };
+  }, []);
+}
+
+export default function ReaderMode({
+  scrollRef,
+  title,
+  settings,
+  onSave,
+  shared,
+  onExit,
+}: {
+  scrollRef: RefObject<HTMLElement>;
+  title: string;
+  /** Настройка плеера, сохранённая у заметки; пусто — умолчания. */
+  settings: PlayerSettings | null | undefined;
+  onSave: (next: PlayerSettings) => void;
+  /** true — onSave сохраняет для всех, кто открывает заметку; false — гость. */
+  shared: boolean;
+  onExit: () => void;
+}) {
+  const [cfg, setCfg] = useState<PlayerSettings>(() => normalizePlayer(settings));
+  const [phase, setPhaseState] = useState<Phase>("idle");
+  const [shown, setShownState] = useState(true);
+  const [sheet, setSheetState] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [hint, setHint] = useState(false);
+  // Часы тикают в ref'ах, а не в state: иначе кадр прокрутки перерисовывал
+  // бы панель 60 раз в секунду. repaint — раз в 200 мс.
+  const [, repaint] = useReducer((n: number) => n + 1, 0);
+
+  const cfgRef = useRef(cfg);
+  const phaseRef = useRef<Phase>("idle");
+  const shownRef = useRef(true);
+  const sheetRef = useRef(false);
+  const progress = useRef(0); // доля прокрутки, 0…1
+  const introElapsed = useRef(0); // сколько вступления уже отыграно, с
+  const touching = useRef(false);
+  const holdUntil = useRef(0);
+  const lastPointer = useRef("mouse");
+  const hideTimer = useRef<ReturnType<typeof setTimeout>>();
+  const noteTimer = useRef<ReturnType<typeof setTimeout>>();
+  const hintTimer = useRef<ReturnType<typeof setTimeout>>();
+  const saveTimer = useRef<ReturnType<typeof setTimeout>>();
+  const saved = useRef(cfg);
+  const topRef = useRef<HTMLDivElement>(null);
+  const onSaveRef = useRef(onSave);
+  const onExitRef = useRef(onExit);
+  onSaveRef.current = onSave;
+  onExitRef.current = onExit;
+
+  useWakeLock();
+
+  const setPhase = (next: Phase) => {
+    phaseRef.current = next;
+    setPhaseState(next);
+  };
+  const setShown = (next: boolean) => {
+    shownRef.current = next;
+    setShownState(next);
+  };
+  const setSheet = (next: boolean) => {
+    sheetRef.current = next;
+    setSheetState(next);
+  };
+
+  // Кнопки прячутся сами, только пока идёт текст или ещё ничего не начато:
+  // на паузе и в конце человеку нужна кнопка, а не чистый экран.
+  const arm = useCallback(() => {
+    clearTimeout(hideTimer.current);
+    hideTimer.current = setTimeout(() => {
+      if (sheetRef.current || phaseRef.current === "pause" || phaseRef.current === "done") return;
+      setShown(false);
+      if (!uiStorage.getReaderHintSeen()) {
+        setHint(true);
+        clearTimeout(hintTimer.current);
+        hintTimer.current = setTimeout(() => setHint(false), NOTE_MS);
+      }
+    }, HIDE_MS);
+  }, []);
+
+  const reveal = useCallback(() => {
+    setShown(true);
+    setHint(false);
+    arm();
+  }, [arm]);
+
+  const say = (text: string) => {
+    setNote(text);
+    clearTimeout(noteTimer.current);
+    noteTimer.current = setTimeout(() => setNote(null), NOTE_MS);
+  };
+
+  const flushSave = useCallback(() => {
+    clearTimeout(saveTimer.current);
+    const next = cfgRef.current;
+    if (samePlayer(next, saved.current)) return;
+    saved.current = next;
+    onSaveRef.current(next);
+  }, []);
+
+  // «Быстрее» жмут несколько раз подряд — сохраняем итог, а не каждый шаг.
+  const apply = (next: PlayerSettings, now = false) => {
+    cfgRef.current = next;
+    setCfg(next);
+    clearTimeout(saveTimer.current);
+    if (now) flushSave();
+    else saveTimer.current = setTimeout(flushSave, SAVE_DEBOUNCE_MS);
+  };
+
+  // Настройку поменял кто-то другой (или пришёл ответ сервера) — берём её.
+  const incomingIntro = settings?.intro;
+  const incomingDuration = settings?.duration;
+  useEffect(() => {
+    if (incomingIntro === undefined || incomingDuration === undefined) return;
+    const next = normalizePlayer({ intro: incomingIntro, duration: incomingDuration });
+    if (samePlayer(next, saved.current)) return;
+    saved.current = next;
+    cfgRef.current = next;
+    setCfg(next);
+  }, [incomingIntro, incomingDuration]);
+
+  useEffect(() => {
+    arm();
+    return () => {
+      clearTimeout(hideTimer.current);
+      clearTimeout(noteTimer.current);
+      clearTimeout(hintTimer.current);
+      flushSave();
+      // Режим закрыли не кнопкой (ушли со страницы заметки) — настоящий
+      // полный экран без него не нужен.
+      exitNativeFullscreen();
+    };
+  }, [arm, flushSave]);
+
+  // Тап по тексту, мышь, палец на экране.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const fraction = () => {
+      const max = el.scrollHeight - el.clientHeight;
+      return max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 0;
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      lastPointer.current = e.pointerType || "mouse";
+    };
+    // Где мышь была в последний раз — следим по всему окну, а не только по
+    // тексту. Курсор стоит на кнопке «пуск», панель прячется, под курсором
+    // оказывается текст — и WebKit шлёт тексту «движение», хотя мышь никто
+    // не трогал; так же он делает, когда текст едет под неподвижным курсором.
+    // Настоящее движение отличается одним: у него другие координаты.
+    let lastX = -1;
+    let lastY = -1;
+    let mouseMoved = false;
+    const trackMouse = (e: PointerEvent) => {
+      if (e.pointerType !== "mouse") return;
+      mouseMoved = e.clientX !== lastX || e.clientY !== lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    };
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.(INTERACTIVE)) return;
+      // Выделяли текст мышью — это не просьба показать кнопки. К пальцу не
+      // относится: там тап и есть единственный способ их вызвать.
+      if (lastPointer.current === "mouse" && window.getSelection()?.toString()) return;
+      // Мышью кнопки вызывает само движение (ниже) — щелчок их не прячет,
+      // иначе они мигали бы: спрятались от щелчка, появились от движения.
+      if (shownRef.current && lastPointer.current !== "mouse") {
+        clearTimeout(hideTimer.current);
+        setShown(false);
+        return;
+      }
+      if (!shownRef.current) uiStorage.setReaderHintSeen(true);
+      reveal();
+    };
+    let lastMove = 0;
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== "mouse" || !mouseMoved) return;
+      const now = performance.now();
+      if (shownRef.current && now - lastMove < 400) return;
+      lastMove = now;
+      reveal();
+    };
+    const onTouchStart = () => {
+      touching.current = true;
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length > 0) return;
+      touching.current = false;
+      holdUntil.current = performance.now() + 150;
+    };
+    const onWheel = () => {
+      holdUntil.current = performance.now() + 200;
+    };
+    // Пока плеер стоит, часы всё равно показывают место в тексте: человек
+    // пролистал до второго куплета — видит, с какой минуты песни поедет.
+    let scheduled = 0;
+    const onScroll = () => {
+      if (phaseRef.current === "intro" || phaseRef.current === "play" || scheduled) return;
+      scheduled = requestAnimationFrame(() => {
+        scheduled = 0;
+        progress.current = fraction();
+        if (phaseRef.current === "done" && progress.current < 0.999) setPhase("pause");
+        repaint();
+      });
+    };
+    // capture: успеть раньше обработчика на самом тексте.
+    window.addEventListener("pointermove", trackMouse, { capture: true, passive: true });
+    window.addEventListener("pointerdown", trackMouse, { capture: true, passive: true });
+    el.addEventListener("pointerdown", onPointerDown, { passive: true });
+    el.addEventListener("click", onClick);
+    el.addEventListener("pointermove", onPointerMove, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      if (scheduled) cancelAnimationFrame(scheduled);
+      window.removeEventListener("pointermove", trackMouse, { capture: true });
+      window.removeEventListener("pointerdown", trackMouse, { capture: true });
+      el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("click", onClick);
+      el.removeEventListener("pointermove", onPointerMove);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("scroll", onScroll);
+    };
+  }, [scrollRef, reveal]);
+
+  // Сама прокрутка. Один цикл на вступление и на текст: переход между ними
+  // не должен пересоздавать кадр и терять долю секунды.
+  const running = phase === "intro" || phase === "play";
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!running || !el) return;
+    const maxScroll = () => el.scrollHeight - el.clientHeight;
+    const fraction = () => {
+      const max = maxScroll();
+      return max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 1;
+    };
+    let raf = 0;
+    let last = performance.now();
+    let lastPaint = 0;
+    let lastTop = el.scrollTop;
+    if (phaseRef.current === "play") progress.current = fraction();
+
+    const frame = (now: number) => {
+      const dt = Math.max(0, (now - last) / 1000);
+      last = now;
+      const settingsNow = cfgRef.current;
+      if (phaseRef.current === "intro") {
+        introElapsed.current += dt;
+        if (introElapsed.current >= settingsNow.intro) {
+          introElapsed.current = settingsNow.intro;
+          progress.current = fraction();
+          lastTop = el.scrollTop;
+          setPhase("play");
+        }
+      } else {
+        const top = el.scrollTop;
+        const max = maxScroll();
+        // Человек тянет текст сам (палец, колесо, инерция после броска) —
+        // не спорим с ним за scrollTop, а запоминаем, куда он приехал:
+        // дальше поедем оттуда.
+        const moved = Math.abs(top - lastTop) > 1.5;
+        if (moved) holdUntil.current = Math.max(holdUntil.current, now + 120);
+        if (touching.current || now < holdUntil.current || moved) {
+          progress.current = fraction();
+          lastTop = top;
+        } else {
+          progress.current = Math.min(1, progress.current + progressDelta(dt, settingsNow));
+          el.scrollTop = progress.current * max;
+          // Браузер округляет scrollTop — сравнивать на следующем кадре
+          // надо с тем, что он реально поставил, а не с тем, что просили.
+          lastTop = el.scrollTop;
+          if (progress.current >= 1 || max <= 0) {
+            progress.current = 1;
+            clearTimeout(hideTimer.current);
+            setPhase("done");
+            setShown(true);
+            return;
+          }
+        }
+      }
+      if (now - lastPaint > 200) {
+        lastPaint = now;
+        repaint();
+      }
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(raf);
+  }, [running, scrollRef]);
+
+  const toTop = () => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = 0;
+    progress.current = 0;
+    introElapsed.current = 0;
+  };
+
+  // С самого верха — через вступление; с середины текста — едем сразу:
+  // вступление имеет смысл только в начале песни.
+  const start = () => {
+    const el = scrollRef.current;
+    const atTop = !el || el.scrollTop <= 2;
+    setPhase(atTop && introElapsed.current < cfgRef.current.intro ? "intro" : "play");
+    arm();
+  };
+
+  const toggle = () => {
+    if (phaseRef.current === "intro" || phaseRef.current === "play") {
+      clearTimeout(hideTimer.current);
+      setPhase("pause");
+      setShown(true);
+      return;
+    }
+    if (phaseRef.current === "done") toTop();
+    start();
+  };
+
+  const restart = () => {
+    const wasRunning = phaseRef.current === "intro" || phaseRef.current === "play";
+    toTop();
+    if (wasRunning) start();
+    else {
+      setPhase("idle");
+      arm();
+    }
+    repaint();
+  };
+
+  const changeSpeed = (direction: 1 | -1) => {
+    apply(stepDuration(cfgRef.current, direction));
+    arm();
+  };
+
+  const skipIntro = () => {
+    if (phaseRef.current !== "intro") return;
+    const next = withIntro(cfgRef.current, introElapsed.current);
+    introElapsed.current = next.intro;
+    apply(next, true);
+    const el = scrollRef.current;
+    const max = el ? el.scrollHeight - el.clientHeight : 0;
+    progress.current = el && max > 0 ? el.scrollTop / max : 0;
+    setPhase("play");
+    say(t(shared ? "reader.introSaved" : "reader.introSet", { time: formatClock(next.intro) }));
+    arm();
+  };
+
+  const openSheet = () => {
+    clearTimeout(hideTimer.current);
+    if (phaseRef.current === "intro" || phaseRef.current === "play") setPhase("pause");
+    setSheet(true);
+    setShown(true);
+  };
+
+  const closeSheet = () => {
+    setSheet(false);
+    flushSave();
+    arm();
+  };
+
+  const exit = () => {
+    flushSave();
+    onExitRef.current();
+  };
+
+  // Клавиатура (компьютер, планшет с клавиатурой, педаль-перелистывалка,
+  // которая шлёт пробел): пробел — пуск/пауза, Esc — выход.
+  const toggleRef = useRef(toggle);
+  const closeSheetRef = useRef(closeSheet);
+  const exitRef = useRef(exit);
+  toggleRef.current = toggle;
+  closeSheetRef.current = closeSheet;
+  exitRef.current = exit;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        // Открыта плашка «A− % A+» — Esc закрывает её (она слушает сама).
+        if (topRef.current?.querySelector('[aria-expanded="true"]')) return;
+        e.preventDefault();
+        if (sheetRef.current) closeSheetRef.current();
+        else exitRef.current();
+        return;
+      }
+      if (e.key !== " " || sheetRef.current) return;
+      if ((e.target as Element | null)?.closest?.("input,textarea,select,button,[contenteditable=true]")) return;
+      e.preventDefault();
+      toggleRef.current();
+    };
+    // Из настоящего полного экрана человек вышел сам (Esc, жест «назад») —
+    // закрываем и режим: иначе он остался бы в приложении без шапки.
+    const onFullscreenChange = () => {
+      if (!nativeFullscreenElement()) exitRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
+    };
+  }, []);
+
+  const el = scrollRef.current;
+  const atTop = !el || el.scrollTop <= 2;
+  const time =
+    phase === "done"
+      ? cfg.duration
+      : phase === "intro" || (atTop && phase !== "play")
+        ? Math.min(introElapsed.current, cfg.intro)
+        : timeAt(progress.current, cfg);
+  const timePct = Math.min(100, (100 * time) / cfg.duration);
+  const introPct = Math.min(100, (100 * cfg.intro) / cfg.duration);
+
+  // visibility вместе с прозрачностью: спрятанные кнопки не должны ловить
+  // ни тап, ни Tab.
+  const chrome = `transition-[opacity,visibility] duration-200 ${shown ? "visible opacity-100" : "invisible opacity-0"}`;
+  const panelButton = "flex h-12 items-center justify-center rounded-[14px] bg-white/10 text-nav-text active:bg-white/20";
+  const stepButton =
+    "flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] bg-muted text-xl font-extrabold text-primary hover:bg-muted-hover disabled:opacity-30";
+
+  return (
+    <>
+      {phase !== "idle" && (
+        <div
+          aria-hidden
+          data-testid="reader-progress"
+          className="pointer-events-none fixed bottom-0 left-0 z-[70] h-1 rounded-r bg-brand"
+          style={{ width: `${timePct}%` }}
+        />
+      )}
+
+      {hint && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-[34px] z-[70] flex justify-center px-4" data-testid="reader-hint">
+          <div className="rounded-full bg-nav/90 px-[18px] py-[11px] text-sm font-bold text-nav-text shadow-nav">{t("reader.hint")}</div>
+        </div>
+      )}
+
+      {note && (
+        <div className="pointer-events-none fixed inset-x-0 top-[calc(84px+var(--safe-top))] z-[72] flex justify-center px-4" role="status">
+          <div className="rounded-full bg-lime px-[18px] py-[11px] text-sm font-extrabold text-on-lime shadow-card">{note}</div>
+        </div>
+      )}
+
+      {phase === "intro" && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-[210px] z-[70] flex justify-center px-4">
+          <button
+            type="button"
+            onClick={skipIntro}
+            aria-label={t("reader.countdownAria")}
+            data-testid="reader-countdown"
+            className="pointer-events-auto flex items-center gap-3 rounded-full bg-nav py-2.5 pl-3 pr-5 text-left text-nav-text shadow-nav"
+          >
+            <span className="flex h-11 min-w-[62px] items-center justify-center rounded-full bg-lime px-2.5 text-xl font-extrabold tabular-nums text-on-lime">
+              {formatCountdown(cfg.intro - introElapsed.current)}
+            </span>
+            <span className="flex flex-col gap-px">
+              <span className="text-sm font-extrabold">{t("reader.countdownTitle")}</span>
+              <span className="text-xs font-semibold text-nav-muted">{t("reader.countdownSkip")}</span>
+            </span>
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={topRef}
+        data-testid="reader-top"
+        onPointerDown={arm}
+        className={`fixed inset-x-0 top-0 z-[71] flex items-center gap-1.5 border-b bg-app/95 px-3 pb-3 pt-[calc(14px+var(--safe-top))] ${chrome}`}
+      >
+        <button
+          type="button"
+          onClick={exit}
+          title={t("reader.exit")}
+          aria-label={t("reader.exit")}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-surface text-primary shadow-card"
+        >
+          <Minimize size={20} strokeWidth={2.4} />
+        </button>
+        <div className="min-w-0 flex-1 truncate text-center text-[15px] font-extrabold text-primary">{title}</div>
+        <ContentScaleButton />
+      </div>
+
+      <div
+        data-testid="reader-panel"
+        onPointerDown={arm}
+        className={`fixed inset-x-3 bottom-[calc(18px+var(--safe-bottom))] z-[70] mx-auto max-w-[420px] rounded-[26px] bg-nav px-2.5 pb-2.5 pt-3.5 text-nav-text shadow-nav ${chrome}`}
+      >
+        <div className="flex items-center gap-2.5 px-1.5">
+          <span className="min-w-[34px] text-[13px] font-extrabold tabular-nums" data-testid="reader-clock">
+            {formatClock(time)}
+          </span>
+          <div className="relative h-2 flex-1 overflow-hidden rounded bg-white/15">
+            <div className="absolute inset-y-0 left-0 bg-white/35" style={{ width: `${introPct}%` }} />
+            <div className="absolute inset-y-0 left-0 bg-lime" style={{ width: `${timePct}%` }} />
+          </div>
+          <span className="min-w-[34px] text-right text-[13px] font-extrabold tabular-nums" data-testid="reader-total">
+            {formatClock(cfg.duration)}
+          </span>
+        </div>
+        <div className="pl-[50px] pr-1.5 pt-1 text-[11px] font-bold text-nav-muted">
+          {cfg.intro > 0 ? t("reader.introCaption", { time: formatClock(cfg.intro) }) : t("reader.noIntro")}
+        </div>
+        <div className="mt-2.5 flex items-center gap-1.5">
+          <button type="button" onClick={restart} title={t("reader.restart")} aria-label={t("reader.restart")} className={`${panelButton} w-11 shrink-0`}>
+            <SkipBack size={18} strokeWidth={2.4} />
+          </button>
+          <button type="button" onClick={() => changeSpeed(1)} className={`${panelButton} min-w-0 flex-1 text-[13px] font-extrabold`}>
+            {t("reader.slower")}
+          </button>
+          <button
+            type="button"
+            onClick={toggle}
+            aria-label={running ? t("reader.pause") : t("reader.play")}
+            data-testid="reader-toggle"
+            className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-lime text-on-lime active:opacity-80"
+          >
+            {running ? <Pause size={22} fill="currentColor" strokeWidth={0} /> : <Play size={22} fill="currentColor" strokeWidth={0} className="ml-0.5" />}
+          </button>
+          <button type="button" onClick={() => changeSpeed(-1)} className={`${panelButton} min-w-0 flex-1 text-[13px] font-extrabold`}>
+            {t("reader.faster")}
+          </button>
+          <button type="button" onClick={openSheet} title={t("reader.setup")} aria-label={t("reader.setup")} className={`${panelButton} w-11 shrink-0`}>
+            <SlidersHorizontal size={19} strokeWidth={2.2} />
+          </button>
+        </div>
+      </div>
+
+      {sheet && (
+        <div
+          className="modal-in fixed inset-0 z-[75] flex items-end justify-center bg-black/40 sm:items-center sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeSheet();
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("reader.sheet.title")}
+            className="sheet-in w-full max-w-[520px] rounded-t-[28px] bg-surface px-5 pb-[max(24px,var(--safe-bottom))] pt-2.5 shadow-xl sm:rounded-[28px] sm:pb-6 sm:pt-5"
+          >
+            <div className="mx-auto mb-4 h-[5px] w-11 rounded-full bg-muted-active sm:hidden" aria-hidden />
+            <div className="text-[22px] font-extrabold tracking-tight text-primary">{t("reader.sheet.title")}</div>
+            <div className="mt-1 text-[13px] font-semibold text-subtle">{t(shared ? "reader.sheet.shared" : "reader.sheet.local")}</div>
+
+            <div className="mt-5 flex items-center gap-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-base font-extrabold text-primary">{t("reader.sheet.intro")}</div>
+                <div className="mt-0.5 text-[13px] font-semibold text-subtle">{t("reader.sheet.introHint")}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => apply(stepIntro(cfg, -1))}
+                disabled={samePlayer(stepIntro(cfg, -1), cfg)}
+                aria-label={t("reader.sheet.introLess")}
+                className={stepButton}
+              >
+                −
+              </button>
+              <div className="min-w-[54px] text-center text-xl font-extrabold tabular-nums text-primary" data-testid="reader-intro-value">
+                {formatClock(cfg.intro)}
+              </div>
+              <button
+                type="button"
+                onClick={() => apply(stepIntro(cfg, 1))}
+                disabled={samePlayer(stepIntro(cfg, 1), cfg)}
+                aria-label={t("reader.sheet.introMore")}
+                className={stepButton}
+              >
+                +
+              </button>
+            </div>
+
+            <div className="mt-[18px] flex items-center gap-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-base font-extrabold text-primary">{t("reader.sheet.total")}</div>
+                <div className="mt-0.5 text-[13px] font-semibold text-subtle">{t("reader.sheet.totalHint")}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => apply(stepDuration(cfg, -1))}
+                disabled={samePlayer(stepDuration(cfg, -1), cfg)}
+                aria-label={t("reader.sheet.totalLess")}
+                className={stepButton}
+              >
+                −
+              </button>
+              <div className="min-w-[54px] text-center text-xl font-extrabold tabular-nums text-primary" data-testid="reader-total-value">
+                {formatClock(cfg.duration)}
+              </div>
+              <button
+                type="button"
+                onClick={() => apply(stepDuration(cfg, 1))}
+                disabled={samePlayer(stepDuration(cfg, 1), cfg)}
+                aria-label={t("reader.sheet.totalMore")}
+                className={stepButton}
+              >
+                +
+              </button>
+            </div>
+
+            <div className="mt-5 rounded-[18px] bg-brand-soft px-4 py-3.5 text-sm font-bold leading-snug text-brand-text">
+              {t(shared ? "reader.sheet.summaryShared" : "reader.sheet.summaryLocal", { time: formatClock(scrollSeconds(cfg)) })}
+            </div>
+
+            <button
+              type="button"
+              onClick={closeSheet}
+              className="mt-4 h-[52px] w-full rounded-full bg-accent text-[15px] font-extrabold text-on-accent"
+            >
+              {t("reader.sheet.done")}
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

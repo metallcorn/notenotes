@@ -24,6 +24,7 @@ from app.schemas.item import (
     ItemVersionOut,
     ShareItemIn,
     ShareItemOut,
+    player_settings,
 )
 from app.schemas.tag import ItemTagOut
 from app.security import hash_password
@@ -108,6 +109,7 @@ async def _serialize(db: AsyncSession, item: Item, user_id: uuid.UUID) -> ItemOu
         deleted_at=item.deleted_at,
         vault=item.properties.get("vault"),
         detected_addresses=item.properties.get("detected_addresses") or [],
+        player=player_settings(item.properties),
     )
 
 
@@ -437,7 +439,7 @@ async def update_item(
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Папка вне этого спейса")
         item.folder_id = payload.folder_id
 
-    if fields & {"icon", "color", "pinned", "vault"}:
+    if fields & {"icon", "color", "pinned", "vault", "player"}:
         # Косметика заметки живёт в properties (JSONB) — не заводить под неё
         # типизированные колонки. Переприсваиваем весь dict, а не мутируем
         # in-place: иначе SQLAlchemy не увидит изменение JSONB-колонки.
@@ -459,7 +461,18 @@ async def update_item(
                 properties["vault"] = payload.vault
             else:
                 properties.pop("vault", None)
+        if "player" in fields:
+            if payload.player:
+                properties["player"] = payload.player.model_dump()
+            else:
+                properties.pop("player", None)
         item.properties = properties
+        if fields == {"player"}:
+            # Скорость прокрутки подкручивают прямо во время песни — это не
+            # правка заметки: она не должна всплывать наверх списка с
+            # «изменено только что». Явное присваивание выражения отключает
+            # onupdate=now() у колонки на этот UPDATE.
+            item.updated_at = Item.updated_at
 
     await db.commit()
     await db.refresh(item)

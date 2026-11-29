@@ -52,7 +52,7 @@ const PUBLIC_VIEW_EXTENSIONS = [
   Markdown.configure({ html: true, transformPastedText: true }),
 ];
 
-export default function PublicNoteView({ content, token }: { content: string; token: string }) {
+export default function PublicNoteView({ content, token, scale = 1 }: { content: string; token: string; scale?: number }) {
   // PUBLIC_VIEW_EXTENSIONS — модульная константа, стабильная сама по
   // себе (та же причина стабильности важна, что у editorExtensions в
   // NoteEditor.tsx, просто здесь для этого не нужен useMemo). Компонент
@@ -69,7 +69,9 @@ export default function PublicNoteView({ content, token }: { content: string; to
   // /uploads (lib/attachmentText.ts).
   return (
     <AttachmentTextPathContext.Provider value={(id) => `/public/${token}/uploads/${id}/text`}>
-      <div className="prose prose-sm max-w-none">
+      {/* Размер шрифта — на обёртке, как в NoteEditor: в правиле .tiptap он
+          перемножился бы сам на себя (класс висит и на вложенном узле). */}
+      <div className="prose prose-sm max-w-none" style={scale === 1 ? undefined : { fontSize: `${scale}em` }}>
         <EditorContent editor={editor} />
       </div>
     </AttachmentTextPathContext.Provider>

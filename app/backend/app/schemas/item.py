@@ -1,9 +1,39 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from app.schemas.tag import ItemTagOut
+
+
+class PlayerSettings(BaseModel):
+    """Автопрокрутка заметки в полноэкранном режиме («плеер» — текст песни
+    на репетиции). Два числа в секундах: сколько текст стоит, пока играет
+    вступление, и к какому моменту он должен доехать до конца. Хранится в
+    properties.player — настройка заметки, а не устройства: настроил один,
+    у остальных (и по публичной ссылке) едет так же."""
+
+    intro: int = Field(ge=0, le=600)
+    duration: int = Field(ge=10, le=3600)
+
+    @model_validator(mode="after")
+    def _room_to_scroll(self) -> "PlayerSettings":
+        # Меньше 10 секунд на сам текст — это уже не прокрутка, а прыжок.
+        if self.duration - self.intro < 10:
+            raise ValueError("duration должна быть хотя бы на 10 секунд больше intro")
+        return self
+
+
+def player_settings(properties: dict) -> PlayerSettings | None:
+    """properties.player → схема. Битое значение читается как «не настроено»,
+    а не роняет выдачу всей заметки."""
+    raw = properties.get("player")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return PlayerSettings.model_validate(raw)
+    except ValidationError:
+        return None
 
 
 class ItemCreate(BaseModel):
@@ -30,6 +60,8 @@ class ItemUpdate(BaseModel):
     color: str | None = Field(default=None, max_length=32)
     pinned: bool | None = None
     vault: dict | None = None
+    # null — сбросить настройку плеера к умолчанию.
+    player: PlayerSettings | None = None
 
 
 class ItemMoveSpace(BaseModel):
@@ -64,6 +96,7 @@ class ItemOut(BaseModel):
     # detected_events (своя лента в ActivityView), сюда отдельный эндпоинт
     # не нужен.
     detected_addresses: list[dict] = []
+    player: PlayerSettings | None = None
 
 
 class ShareItemIn(BaseModel):
@@ -85,11 +118,14 @@ class PublicItemOut(BaseModel):
     """Публичные страницы (routers/public.py) — намеренно узкая схема:
     никаких space_id/author_id/folder_id/vault/tags/detected_addresses,
     это внутренние поля, которым нечего делать в ответе анонимному
-    посетителю."""
+    посетителю. player — исключение по смыслу, а не по небрежности: владелец
+    настроил прокрутку и делится ссылкой, чтобы у гостя ехало так же; это
+    два числа, а не properties целиком."""
 
     title: str
     content: str
     updated_at: datetime
+    player: PlayerSettings | None = None
 
 
 class DetectedEventDismissIn(BaseModel):

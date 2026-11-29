@@ -149,3 +149,32 @@ async def test_share_preview_uses_first_real_image_as_og_image(auth_client, clie
 
     base_url = get_settings().public_base_url.rstrip("/")
     assert f'og:image" content="{base_url}/api/public/{token}/uploads/{upload_id}"' in r.text
+
+
+# --- плеер: гость получает настройку прокрутки, но не больше ---------------
+
+
+async def test_public_view_carries_player_settings_and_nothing_else(auth_client, client):
+    item_id = await _make_public_note(auth_client)
+    await auth_client.patch(
+        f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220}, "icon": "🎸", "pinned": True}
+    )
+    r = await auth_client.post(f"/api/items/{item_id}/share", json={"single_use": False})
+    token = r.json()["share_token"]
+
+    r = await client.get(f"/api/public/{token}")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["player"] == {"intro": 15, "duration": 220}
+    # Схема остаётся узкой: из properties наружу — только эти два числа.
+    assert set(body) == {"title", "content", "updated_at", "player"}
+
+
+async def test_public_view_without_player_settings(auth_client, client):
+    item_id = await _make_public_note(auth_client)
+    r = await auth_client.post(f"/api/items/{item_id}/share", json={"password": "sekret123", "single_use": False})
+    token = r.json()["share_token"]
+
+    r = await client.post(f"/api/public/{token}/unlock", json={"password": "sekret123"})
+    assert r.status_code == 200
+    assert r.json()["player"] is None

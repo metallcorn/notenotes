@@ -14,7 +14,7 @@ import { Markdown } from "tiptap-markdown";
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, CSSProperties, RefObject } from "react";
 import { createPortal } from "react-dom";
-import { AlarmClock, Archive, ArrowRight, ChevronDown, ChevronLeft, Code2, Download, Eye, FileText, Globe, History, Lock, MoreVertical, Palette, Pencil, Pin, PinOff, Smile, Sparkles, Tag as TagIcon, Trash2, Users, WifiOff } from "lucide-react";
+import { AlarmClock, Archive, ArrowRight, ChevronDown, ChevronLeft, Code2, Download, Eye, FileText, Globe, History, Lock, Maximize, MoreVertical, Palette, Pencil, Pin, PinOff, Smile, Sparkles, Tag as TagIcon, Trash2, Users, WifiOff } from "lucide-react";
 import { ApiError } from "../api/client";
 import type { Item } from "../api/types";
 import { dateLocale, t } from "../i18n";
@@ -54,6 +54,7 @@ import VersionHistoryPanel from "./VersionHistoryPanel";
 import EditorToolbar from "./EditorToolbar";
 import MobileEditorToolbar from "./MobileEditorToolbar";
 import ContentScaleButton, { ContentScaleBadge } from "./ContentScaleControl";
+import ReaderMode, { ReaderEnterButton, exitNativeFullscreen, requestNativeFullscreen } from "./ReaderMode";
 import NoteLookSheet from "./NoteLookSheet";
 import AiMenu, { type AiAction } from "./AiMenu";
 import ImageToolbar from "./ImageToolbar";
@@ -176,6 +177,7 @@ function MobileNoteActionsMenu({
   vaultTargetId,
   onToVault,
   suggestTags,
+  onReader,
   onClose,
 }: {
   triggerRef: RefObject<HTMLButtonElement>;
@@ -197,6 +199,7 @@ function MobileNoteActionsMenu({
   vaultTargetId: string | null;
   onToVault: (spaceId: string) => void;
   suggestTags: { mutate: () => void; isPending: boolean };
+  onReader: () => void;
   onClose: () => void;
 }) {
   // triggerRef больше не нужен для позиционирования: меню — шторка снизу
@@ -326,6 +329,10 @@ function MobileNoteActionsMenu({
         </div>
 
         <div className="mt-3.5 rounded-2xl bg-muted p-1">
+          {row(t("reader.enter"), Maximize, () => {
+            onReader();
+            onClose();
+          })}
           {row(t("note.menu.suggestTags"), Sparkles, () => {
             suggestTags.mutate();
             onClose();
@@ -437,6 +444,15 @@ export default function NoteEditor({
   const contentScale = useContentScale();
   const zoomGestureActive = useZoomGestures(scrollRef, !!item);
   useScaleScrollAnchor(scrollRef, contentScale);
+  // Полный экран (components/ReaderMode.tsx): на экране только заголовок и
+  // текст. Режим на это время — «Просмотр»; прежний возвращается на выходе.
+  const [reader, setReader] = useState(false);
+  // Для BubbleMenu: он берёт shouldShow один раз при монтировании и свежего
+  // состояния не видит.
+  const readerRef = useRef(false);
+  readerRef.current = reader;
+  const modeBeforeReader = useRef<Mode | null>(null);
+  const readerItemId = useRef<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -901,10 +917,20 @@ export default function NoteEditor({
   // Заблокировать редактирование, пока совместная заметка подключается
   // или если связь оборвалась — осознанное решение (см. обсуждение):
   // проще и безопаснее, чем тихо давать печатать локально без синка.
+  //
+  // Один эффект на обе причины «нельзя печатать» (связь и режим «Просмотр»).
+  // Раньше их было два, и каждый выставлял editable по своей причине, не
+  // глядя на чужую: переподключение коллаборации делало редактируемой
+  // заметку, открытую в «Просмотре».
+  // editable — здесь, а не пропом в useEditor(...): та же причина, что у
+  // комментария про editorExtensions/editorProps выше — надёжнее явно
+  // дёрнуть editor.setEditable, чем полагаться на то, что @tiptap/react
+  // подхватит новое значение внутри options-объекта на очередной рендер.
   useEffect(() => {
     if (!editor) return;
-    editor.setEditable(collabStatus !== "connecting" && collabStatus !== "disconnected" && collabStatus !== "stale");
-  }, [editor, collabStatus]);
+    const online = collabStatus !== "connecting" && collabStatus !== "disconnected" && collabStatus !== "stale";
+    editor.setEditable(online && mode !== "view");
+  }, [editor, collabStatus, mode]);
 
   // Переподключение к живой коллаборации. Два повода:
   //  - "stale" — сервер сам разорвал комнату (app/collab.py::invalidate_room,
@@ -1151,7 +1177,7 @@ export default function NoteEditor({
     onStatus: setStatus,
   });
 
-  function switchMode(next: Mode) {
+  function switchMode(next: Mode, persist = true) {
     if (next === mode || !editor) return;
     if (next === "raw") {
       setContent(editor.storage.markdown.getMarkdown());
@@ -1166,8 +1192,38 @@ export default function NoteEditor({
     setMode(next);
     // На телефоне режим не запоминается: каждая заметка открывается в
     // чтении (см. эффект ниже), «Править» — осознанный шаг для этой одной.
-    if (!isPhone) uiStorage.setNoteEditorMode(next);
+    if (persist && !isPhone) uiStorage.setNoteEditorMode(next);
   }
+
+  // Вход — из обработчика клика: настоящий полный экран браузер даёт только
+  // по жесту человека. Режим на это время не запоминается (persist=false):
+  // человек, который держит «Правку», после выхода снова в ней.
+  function enterReader() {
+    if (reader || !editor) return;
+    modeBeforeReader.current = mode;
+    readerItemId.current = itemId;
+    switchMode("view", false);
+    setShowToc(false);
+    setShowHistory(false);
+    setReader(true);
+    requestNativeFullscreen();
+  }
+
+  function exitReader() {
+    if (!reader) return;
+    setReader(false);
+    exitNativeFullscreen();
+    const back = modeBeforeReader.current;
+    modeBeforeReader.current = null;
+    if (back) switchMode(back, false);
+  }
+
+  // Открыли другую заметку (ссылка в тексте) — полный экран закрывается,
+  // а режим возвращается к тому, что был до входа.
+  useEffect(() => {
+    if (reader && readerItemId.current !== itemId) exitReader();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemId]);
 
   // Телефон (замечание 22.10): заметки открываются в режиме чтения, чтобы
   // случайный тап не правил текст и инструменты не торчали. Исключение —
@@ -1178,14 +1234,6 @@ export default function NoteEditor({
     setMode(empty ? "wysiwyg" : "view");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item?.id, isPhone]);
-
-  // editable, а не отдельный проп в useEditor(...) — та же причина, что и
-  // у комментария про editorExtensions/editorProps выше: надёжнее явно
-  // дёрнуть editor.setEditable, чем полагаться на то, что @tiptap/react
-  // подхватит новое значение внутри options-объекта на очередной рендер.
-  useEffect(() => {
-    editor?.setEditable(mode !== "view");
-  }, [editor, mode]);
 
   // Без выделения — вся заметка целиком (заменяем весь документ). С
   // выделением — только выбранный фрагмент.
@@ -1683,8 +1731,11 @@ export default function NoteEditor({
   const currentFolder = (folders ?? []).find((f) => f.id === item.folder_id);
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex flex-col">
+    // В полном экране тот же редактор ложится поверх всего приложения —
+    // не второй экземпляр: совместная правка и несохранённый текст
+    // остаются при нём.
+    <div className={reader ? "fixed inset-0 z-[60] flex flex-col bg-app" : "flex h-full flex-col"}>
+      <div className={reader ? "hidden" : "flex flex-col"}>
         {/* Ряд 1: заголовок — намеренно НЕ flex-wrap и без переменной по
             длине компании (теги раньше стояли прямо тут и при их количестве
             заголовок сжимался/переносился — жалоба в отзыве). Только
@@ -1745,7 +1796,10 @@ export default function NoteEditor({
                   )}
                 </span>
               )}
-              {mode === "view" && (
+              {/* Незакреплённой заметке кнопка закрепления в шапке не нужна
+                  (она есть в «⋯») — её место занял полный экран, иначе пути
+                  «спейс › папка» не осталось бы ширины. */}
+              {mode === "view" && item.pinned && (
                 <button
                   onClick={() => updateItem.mutate({ id: item.id, pinned: !item.pinned })}
                   aria-label={item.pinned ? t("note.menu.unpin") : t("note.menu.pin")}
@@ -1756,6 +1810,7 @@ export default function NoteEditor({
                   {item.pinned ? <Pin size={18} fill="currentColor" /> : <Pin size={18} />}
                 </button>
               )}
+              {mode === "view" && <ReaderEnterButton onClick={enterReader} />}
             </>
           ) : (
             <>
@@ -1829,6 +1884,7 @@ export default function NoteEditor({
             </div>
             <div className="ml-1 flex items-center gap-0.5 rounded-xl bg-surface p-0.5 shadow-card">
             <ContentScaleButton variant="pill" />
+            <ReaderEnterButton variant="pill" onClick={enterReader} />
             <div className="relative">
               <button
                 onClick={() => setShowColorPicker((v) => !v)}
@@ -1942,6 +1998,7 @@ export default function NoteEditor({
             vaultTargetId={vaultTargetId}
             onToVault={setPendingSpaceId}
             suggestTags={suggestTags}
+            onReader={enterReader}
             onClose={() => setShowMobileActions(false)}
           />
         )}
@@ -2052,7 +2109,7 @@ export default function NoteEditor({
       <input ref={fileInputRef} type="file" multiple hidden onChange={onPickFile} />
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {mode !== "raw" && !isPhone && (
+        {mode !== "raw" && !isPhone && !reader && (
           <EditorToolbar
             editor={editor}
             onInsertImage={() => imageInputRef.current?.click()}
@@ -2099,7 +2156,14 @@ export default function NoteEditor({
               const next = e.currentTarget.scrollTop > Math.max(limit, 40);
               if (next !== headCollapsed) setHeadCollapsed(next);
             }}
-            className={`relative min-h-0 flex-1 touch-pan-x touch-pan-y overflow-y-auto p-4 ${mode !== "raw" ? "pb-[50vh]" : ""}`}
+            className={`relative min-h-0 flex-1 touch-pan-x touch-pan-y overflow-y-auto p-4 ${mode !== "raw" ? "pb-[50vh]" : ""} ${
+              // Сверху — место под панель с кнопкой выхода: показавшись, она
+              // не должна закрывать заголовок.
+              // На тач-экране в полном экране текст не выделяется: тап там
+              // показывает и прячет кнопки, а два быстрых тапа выделяли
+              // строку и вызывали меню «ИИ» посреди песни (поймано e2e).
+              reader ? "overscroll-contain pt-[calc(84px+var(--safe-top))] [@media(pointer:coarse)]:select-none" : ""
+            }`}
             // --content-scale читают карточки внутри заметки (index.css, блок
             // «Масштаб содержимого»). touch-pan-*: прокрутка пальцем остаётся,
             // а щипок браузер отдаёт нам — useZoomGestures меняет им размер
@@ -2150,7 +2214,29 @@ export default function NoteEditor({
             {/* Телефон: заголовочный блок прокручивается вместе с текстом,
                 а не висит шапкой на полэкрана (жалоба 22.10: «когда листаю
                 заметку, шапка закрывает половину, а с клавиатурой — всю»). */}
-            {isPhone && (
+            {/* Заголовок полного экрана. Обёртка смонтирована ВСЕГДА, и
+                шапка телефона ниже на время полного экрана прячется через
+                CSS, а не размонтируется — по той же причине, что и ветка
+                выше: следующий сосед здесь BubbleMenu, а его узел tippy.js
+                уносит из этого контейнера. Вставить что-то «перед ним» React
+                не может: "Failed to execute 'insertBefore'" и упавший экран
+                — поймано e2e при первом же входе в полный экран. */}
+            <div className={reader ? widthClass : "hidden"} style={{ fontSize: `${contentScale}em` }}>
+              {reader && (
+                <h1
+                  data-testid="reader-title"
+                  className="pb-[0.5em] text-[1.9em] font-extrabold leading-[1.1] tracking-tight text-primary"
+                  style={item.color ? { color: item.color } : undefined}
+                >
+                  {title || "Без названия"}
+                </h1>
+              )}
+            </div>
+            {/* Шапка телефона — тоже в постоянной обёртке: без неё поворот
+                телефона набок и обратно (ширина пересекает границу «телефон»)
+                вставлял бы шапку перед тем же BubbleMenu — с тем же падением. */}
+            <div className={isPhone && !reader ? "" : "hidden"}>
+            {isPhone && !reader && (
           <div ref={phoneHeadRef} className="-mt-1 px-1 pb-4">
             <button
               type="button"
@@ -2201,8 +2287,9 @@ export default function NoteEditor({
             </div>
           </div>
         )}
+            </div>
             {editor && (
-              <BubbleMenu editor={editor} shouldShow={({ state }) => mode === "wysiwyg" && !state.selection.empty}>
+              <BubbleMenu editor={editor} shouldShow={({ state }) => !readerRef.current && mode === "wysiwyg" && !state.selection.empty}>
                 <div className="rounded border bg-surface shadow-lg">
                   <AiMenu onAction={applyAiAction} onOpenAssistant={openAssistant} loading={aiLoading} />
                 </div>
@@ -2247,7 +2334,7 @@ export default function NoteEditor({
           {/* Режим чтения на телефоне (макет «Заметка: чтение», 21.10):
               панель форматирования спрятана, править — плавающей кнопкой,
               рядом — фиолетовая «спросить ассистента про эту заметку». */}
-          {mode === "view" && (
+          {mode === "view" && !reader && (
             <div className="absolute inset-x-0 bottom-5 z-10 flex justify-center gap-2.5 md:hidden">
               <button
                 type="button"
@@ -2293,6 +2380,16 @@ export default function NoteEditor({
               readOnly={false}
               showToc={showToc}
               onToggleToc={() => setShowToc((v) => !v)}
+            />
+          )}
+          {reader && (
+            <ReaderMode
+              scrollRef={scrollRef}
+              title={title || "Без названия"}
+              settings={item.player}
+              shared
+              onSave={(player) => updateItem.mutate({ id: item.id, player })}
+              onExit={exitReader}
             />
           )}
           {showToc && mode !== "raw" && <TableOfContentsPanel editor={editor} onClose={() => setShowToc(false)} />}

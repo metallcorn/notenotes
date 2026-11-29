@@ -13,7 +13,7 @@ from app.models import Item
 from app.routers.auth import _client_ip
 from app.routers.items import _UPLOAD_URL_RE
 from app.routers.uploads import _safe_to_inline, _upload_path
-from app.schemas.item import PublicItemOut
+from app.schemas.item import PublicItemOut, player_settings
 from app.security import verify_password
 
 router = APIRouter(prefix="/api/public", tags=["public"])
@@ -58,7 +58,12 @@ async def _get_shared_item(db: AsyncSession, token: str) -> Item:
 
 
 def _public_out(item: Item) -> PublicItemOut:
-    return PublicItemOut(title=item.title, content=item.content, updated_at=item.updated_at)
+    return PublicItemOut(
+        title=item.title,
+        content=item.content,
+        updated_at=item.updated_at,
+        player=player_settings(item.properties),
+    )
 
 
 async def _mark_used_if_single_use(db: AsyncSession, item: Item) -> None:
