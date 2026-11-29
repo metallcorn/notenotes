@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useReducer, useRef, useState, type RefObject } from "react";
-import { Maximize, Minimize, Pause, Play, SkipBack, SlidersHorizontal } from "lucide-react";
+import { useCallback, useEffect, useReducer, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { GripVertical, Maximize, Minimize, Pause, Play, SkipBack, SlidersHorizontal } from "lucide-react";
 import { t } from "../i18n";
-import { uiStorage } from "../lib/storage";
+import { uiStorage, type FloatPos } from "../lib/storage";
 import {
   formatClock,
   formatCountdown,
@@ -29,6 +29,10 @@ import ContentScaleButton from "./ContentScaleControl";
 const HIDE_MS = 3000;
 const NOTE_MS = 2600;
 const SAVE_DEBOUNCE_MS = 800;
+// Палец на отсчёте сдвинулся дальше — это перетаскивание, а не тап.
+const DRAG_PX = 8;
+// Отсчёт, пока его не двигали: внизу по центру.
+const COUNTDOWN_HOME: FloatPos = { x: 0.5, y: 1 };
 // Тап по этим элементам — действие с ними, а не «показать/спрятать кнопки».
 const INTERACTIVE = "a,button,input,textarea,select,summary,label,video,audio,[role=button]";
 
@@ -146,6 +150,7 @@ export default function ReaderMode({
   const [sheet, setSheetState] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [hint, setHint] = useState(false);
+  const [countdownPos, setCountdownPos] = useState<FloatPos | null>(() => uiStorage.getReaderCountdownPos());
   // Часы тикают в ref'ах, а не в state: иначе кадр прокрутки перерисовывал
   // бы панель 60 раз в секунду. repaint — раз в 200 мс.
   const [, repaint] = useReducer((n: number) => n + 1, 0);
@@ -165,6 +170,11 @@ export default function ReaderMode({
   const saveTimer = useRef<ReturnType<typeof setTimeout>>();
   const saved = useRef(cfg);
   const topRef = useRef<HTMLDivElement>(null);
+  const countdownArea = useRef<HTMLDivElement>(null);
+  // Идущее перетаскивание отсчёта: где палец взял плашку и сдвинул ли её.
+  const drag = useRef<{ id: number; x: number; y: number; dx: number; dy: number; moved: boolean } | null>(null);
+  const swallowClickUntil = useRef(0);
+  const countdownPosRef = useRef(countdownPos);
   const onSaveRef = useRef(onSave);
   const onExitRef = useRef(onExit);
   onSaveRef.current = onSave;
@@ -280,6 +290,7 @@ export default function ReaderMode({
       lastY = e.clientY;
     };
     const onClick = (e: MouseEvent) => {
+      if (performance.now() < swallowClickUntil.current) return;
       const target = e.target as Element | null;
       if (target?.closest?.(INTERACTIVE)) return;
       // Выделяли текст мышью — это не просьба показать кнопки. К пальцу не
@@ -529,6 +540,59 @@ export default function ReaderMode({
     };
   }, []);
 
+  // Отсчёт вступления можно утащить туда, где он не закрывает текст (жалоба
+  // 29.11: «думал, он плавающий»). Короткое касание остаётся тапом «слова
+  // пошли»; сдвиг дальше DRAG_PX — перетаскивание.
+  const onCountdownDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, dx: e.clientX - rect.left, dy: e.clientY - rect.top, moved: false };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // указателя уже нет — доедем без захвата
+    }
+  };
+  const onCountdownMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const d = drag.current;
+    const area = countdownArea.current;
+    if (!d || d.id !== e.pointerId || !area) return;
+    if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < DRAG_PX) return;
+    d.moved = true;
+    const box = area.getBoundingClientRect();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const along = (pointer: number, grab: number, start: number, room: number) =>
+      room > 0 ? Math.min(1, Math.max(0, (pointer - grab - start) / room)) : 0.5;
+    const next = {
+      x: along(e.clientX, d.dx, box.left, box.width - rect.width),
+      y: along(e.clientY, d.dy, box.top, box.height - rect.height),
+    };
+    countdownPosRef.current = next;
+    setCountdownPos(next);
+  };
+  // «Слова пошли» срабатывает на отпускание, а не на click: тап сразу после
+  // перетаскивания Chrome за щелчок не считает (click не приходит вовсе), а
+  // секунда тут важна — по ней запоминается вступление.
+  const onCountdownUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const d = drag.current;
+    if (!d || d.id !== e.pointerId) return;
+    drag.current = null;
+    if (d.moved) {
+      if (countdownPosRef.current) uiStorage.setReaderCountdownPos(countdownPosRef.current);
+      return;
+    }
+    if (e.type !== "pointerup") return;
+    // Плашка исчезает раньше, чем браузер досылает click, и тот достаётся
+    // тексту под ней — а там он показал бы или спрятал кнопки.
+    swallowClickUntil.current = performance.now() + 500;
+    skipIntro();
+  };
+  // Щелчок без указателя — это Enter или пробел с клавиатуры.
+  const onCountdownClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (e.detail === 0) skipIntro();
+  };
+  const pillPos = countdownPos ?? COUNTDOWN_HOME;
+
   const el = scrollRef.current;
   const atTop = !el || el.scrollTop <= 2;
   const time =
@@ -571,21 +635,42 @@ export default function ReaderMode({
       )}
 
       {phase === "intro" && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-[210px] z-[70] flex justify-center px-4">
+        // Поле, по которому ездит отсчёт: весь экран, а пока видны кнопки
+        // или подсказка — без них, чтобы плашка их не закрывала. Место
+        // плашки — доля свободного места поля, поэтому за край она не уходит.
+        <div
+          ref={countdownArea}
+          className={`pointer-events-none fixed inset-x-3 z-[70] transition-[top,bottom] duration-200 ${
+            shown
+              ? "bottom-[calc(206px+var(--safe-bottom))] top-[calc(84px+var(--safe-top))]"
+              : `top-[calc(12px+var(--safe-top))] ${hint ? "bottom-[calc(92px+var(--safe-bottom))]" : "bottom-[calc(20px+var(--safe-bottom))]"}`
+          }`}
+        >
           <button
             type="button"
-            onClick={skipIntro}
+            onClick={onCountdownClick}
+            onPointerDown={onCountdownDown}
+            onPointerMove={onCountdownMove}
+            onPointerUp={onCountdownUp}
+            onPointerCancel={onCountdownUp}
             aria-label={t("reader.countdownAria")}
+            title={t("reader.countdownDrag")}
             data-testid="reader-countdown"
-            className="pointer-events-auto flex items-center gap-3 rounded-full bg-nav py-2.5 pl-3 pr-5 text-left text-nav-text shadow-nav"
+            style={{
+              left: `${pillPos.x * 100}%`,
+              top: `${pillPos.y * 100}%`,
+              transform: `translate(${-pillPos.x * 100}%, ${-pillPos.y * 100}%)`,
+            }}
+            className="pointer-events-auto absolute flex max-w-full cursor-grab touch-none select-none items-center gap-3 rounded-full bg-nav py-2.5 pl-3 pr-2.5 text-left text-nav-text shadow-nav active:cursor-grabbing"
           >
             <span className="flex h-11 min-w-[62px] items-center justify-center rounded-full bg-lime px-2.5 text-xl font-extrabold tabular-nums text-on-lime">
               {formatCountdown(cfg.intro - introElapsed.current)}
             </span>
-            <span className="flex flex-col gap-px">
-              <span className="text-sm font-extrabold">{t("reader.countdownTitle")}</span>
-              <span className="text-xs font-semibold text-nav-muted">{t("reader.countdownSkip")}</span>
+            <span className="flex min-w-0 flex-col gap-px">
+              <span className="truncate text-sm font-extrabold">{t("reader.countdownTitle")}</span>
+              <span className="truncate text-xs font-semibold text-nav-muted">{t("reader.countdownSkip")}</span>
             </span>
+            <GripVertical size={18} strokeWidth={2.2} aria-hidden className="shrink-0 text-nav-muted" />
           </button>
         </div>
       )}

@@ -44,14 +44,19 @@ async function tapText(page: Page, hasTouch: boolean) {
   else await page.mouse.click(box.x, box.y);
 }
 
+// Одним запросом к странице, а не по строке за раз: пока плеер едет, перебор
+// девяноста строк в WebKit занимает секунды, и песня успевает кончиться.
 async function visibleMiddle(page: Page, lines: Locator) {
-  const vh = page.viewportSize()!.height;
-  const n = await lines.count();
-  for (let i = 0; i < n; i++) {
-    const b = await lines.nth(i).boundingBox();
-    if (b && b.y > vh * 0.35 && b.y + b.height < vh * 0.55) return { x: b.x + Math.min(40, b.width / 2), y: b.y + b.height / 2 };
-  }
-  throw new Error("в середине экрана нет строки текста");
+  const point = await lines.evaluateAll((els) => {
+    const vh = window.innerHeight;
+    for (const el of els) {
+      const b = el.getBoundingClientRect();
+      if (b.top > vh * 0.35 && b.bottom < vh * 0.55) return { x: b.left + Math.min(40, b.width / 2), y: b.top + b.height / 2 };
+    }
+    return null;
+  });
+  if (!point) throw new Error("в середине экрана нет строки текста");
+  return point;
 }
 
 async function createNote(page: Page, spaceId: string, title: string) {
@@ -206,6 +211,111 @@ test("заметка: полный экран прячет интерфейс, �
     await expect(page.getByPlaceholder("Без названия").locator("visible=true")).toHaveValue("Тестовая песня");
     await expect(page.getByText("Что-то пошло не так")).toHaveCount(0);
   }
+});
+
+test("отсчёт вступления: не закрывает кнопки, перетаскивается и помнит место", async ({ page, hasTouch, browserName }, testInfo) => {
+  test.setTimeout(90_000);
+  const shot = (step: string) => page.screenshot({ path: `test-results/reader-countdown-${testInfo.project.name}-${step}.png` });
+  const spaces = await (await page.request.get("/api/spaces")).json();
+  const id = await createNote(page, spaces[0].id, "Песня с длинным вступлением");
+  // Вступление длинное: за время проверок отсчёт не должен кончиться сам.
+  expect((await page.request.patch(`/api/items/${id}`, { data: { player: { intro: 60, duration: 180 } } })).ok()).toBeTruthy();
+
+  await page.goto(`/?item=${id}`);
+  await expect(page.locator(".ProseMirror")).toContainText("Строка 1: ла-ла-ла", { timeout: 15_000 });
+  await page.waitForTimeout(1500); // коллаборация подключается
+  const { width: vw, height: vh } = page.viewportSize()!;
+  const countdown = page.getByTestId("reader-countdown");
+  const box = async (loc: Locator) => (await loc.boundingBox())!;
+  const start = async () => {
+    await enterButton(page).click();
+    await expect(panel(page)).toBeVisible();
+    await page.getByTestId("reader-toggle").click();
+    await expect(countdown).toBeVisible();
+  };
+
+  // Пока кнопки на экране, отсчёт стоит между шапкой и панелью.
+  await start();
+  await page.waitForTimeout(300); // поле отсчёта доезжает
+  const withChrome = await box(countdown);
+  expect(withChrome.y + withChrome.height).toBeLessThanOrEqual((await box(panel(page))).y);
+  const bar = await box(top(page));
+  expect(withChrome.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+  await shot("1-with-controls");
+
+  // Кнопки ушли — отсчёт опускается к нижнему краю, а не висит посреди текста.
+  // Подсказку «тап по экрану» он при этом не закрывает: стоит над ней, пока она видна.
+  await expect(panel(page)).toBeHidden({ timeout: 6000 });
+  const hint = page.getByTestId("reader-hint");
+  await expect(hint).toBeVisible();
+  await page.waitForTimeout(300); // поле отсчёта доезжает
+  const aboveHint = await box(countdown);
+  expect(aboveHint.y + aboveHint.height).toBeLessThanOrEqual((await box(hint)).y);
+  await expect(hint).toHaveCount(0, { timeout: 5000 });
+  await expect.poll(async () => vh - (await box(countdown)).y - (await box(countdown)).height).toBeLessThan(40);
+  const home = await box(countdown);
+  expect(Math.abs(home.x + home.width / 2 - vw / 2)).toBeLessThanOrEqual(2);
+  await shot("2-home");
+
+  // Перетащили в правый верхний угол: встал там, за край не ушёл, а вступление идёт дальше.
+  await page.mouse.move(home.x + home.width / 2, home.y + home.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(vw / 2, vh / 2, { steps: 5 });
+  await page.mouse.move(vw - 2, 90, { steps: 8 });
+  await page.mouse.up();
+  const inCorner = async () => {
+    const b = await box(countdown);
+    expect(b.x + b.width).toBeLessThanOrEqual(vw - 11);
+    expect(b.x + b.width).toBeGreaterThanOrEqual(vw - 14);
+    expect(b.y).toBeGreaterThanOrEqual(0);
+    expect(b.y + b.height / 2).toBeLessThan(vh / 2);
+  };
+  await inCorner();
+  await expect(countdown).toBeVisible();
+  expect(await scrollTop(page)).toBeLessThanOrEqual(2);
+  await shot("3-dragged");
+
+  // Место запомнено на устройстве: вышли, вошли — отсчёт там же.
+  await page.keyboard.press("Escape");
+  await expect(top(page)).toHaveCount(0);
+  await start();
+  await expect(panel(page)).toBeHidden({ timeout: 6000 });
+  await page.waitForTimeout(300);
+  await inCorner();
+  await expect(hint).toHaveCount(0, { timeout: 5000 });
+
+  if (hasTouch && browserName === "chromium") {
+    // То же пальцем (настоящие касания есть только в Chromium): страница под
+    // плашкой не должна перехватить жест как прокрутку.
+    const cdp = await page.context().newCDPSession(page);
+    const from = await box(countdown);
+    const fx = from.x + from.width / 2;
+    const fy = from.y + from.height / 2;
+    const touch = (type: string, x?: number, y?: number) =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: x === undefined ? [] : [{ x, y: y! }] } as never);
+    await touch("touchStart", fx, fy);
+    for (let i = 1; i <= 8; i++) await touch("touchMove", fx + ((40 - fx) * i) / 8, fy + ((vh / 2 - fy) * i) / 8);
+    await touch("touchEnd");
+    const moved = await box(countdown);
+    expect(moved.x).toBeLessThanOrEqual(14);
+    expect(Math.abs(moved.y + moved.height / 2 - vh / 2)).toBeLessThan(30);
+    await expect(countdown).toBeVisible();
+    expect(await scrollTop(page)).toBeLessThanOrEqual(2);
+  }
+
+  // Короткое касание по-прежнему «слова пошли»: отсчёт уходит, текст едет.
+  // В мобильном Chrome оно идёт сразу за перетаскиванием — такой тап браузер
+  // щелчком не считает, а сработать он обязан. Кнопки при этом не появляются:
+  // тап был по плашке, а не по тексту под ней.
+  const b = await box(countdown);
+  if (hasTouch) await page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2);
+  else await countdown.click();
+  await expect(countdown).toHaveCount(0);
+  if (hasTouch) {
+    await page.waitForTimeout(400);
+    await expect(panel(page)).toBeHidden();
+  }
+  await expect.poll(() => scrollTop(page), { timeout: 8000 }).toBeGreaterThan(10);
 });
 
 test("публичная страница: гость включает размер, полный экран и плеер с настройкой автора", async ({ page: owner, browser }, testInfo) => {

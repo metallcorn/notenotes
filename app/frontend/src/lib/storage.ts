@@ -21,6 +21,12 @@ function write(key: string, value: unknown): void {
   }
 }
 
+/** Место плавающей плашки: доли свободного места экрана, 0…1. */
+export interface FloatPos {
+  x: number;
+  y: number;
+}
+
 export interface ActiveSelection {
   spaceId: string;
   folderId: string | null;
@@ -76,6 +82,16 @@ export const uiStorage = {
   // кнопки» нужна, пока человек сам ни разу их не вызвал.
   getReaderHintSeen: (): boolean => read<boolean>("readerHintSeen", false),
   setReaderHintSeen: (v: boolean): void => write("readerHintSeen", v),
+
+  // Куда человек перетащил отсчёт вступления — чтобы тот не закрывал ему
+  // текст. Доли свободного места экрана (0…1), а не пиксели: место то же и
+  // после поворота телефона. Пусто — отсчёт стоит внизу по центру.
+  getReaderCountdownPos: (): FloatPos | null => {
+    const v = read<Partial<FloatPos> | null>("readerCountdownPos", null);
+    const ok = (n: unknown): n is number => typeof n === "number" && n >= 0 && n <= 1;
+    return v && ok(v.x) && ok(v.y) ? { x: v.x, y: v.y } : null;
+  },
+  setReaderCountdownPos: (v: FloatPos): void => write("readerCountdownPos", v),
 
   // Тот же переключатель ширины, что у заметок, но отдельная настройка —
   // ширина чата с ассистентом не обязана совпадать с шириной заметок.
