@@ -170,7 +170,7 @@ test("заметка: полный экран прячет интерфейс, �
   await shot("5-sheet");
   await sheet.getByRole("button", { name: "Готово" }).click();
   await expect(sheet).toHaveCount(0);
-  await expect.poll(savedPlayer).toEqual({ intro: 5, duration: 25 });
+  await expect.poll(savedPlayer).toEqual({ intro: 5, duration: 25, bpm: null });
 
   // Пролистали сами на четверть — пуск едет оттуда, без вступления.
   await page.evaluate(() => {
@@ -318,6 +318,264 @@ test("отсчёт вступления: не закрывает кнопки, �
   await expect.poll(() => scrollTop(page), { timeout: 8000 }).toBeGreaterThan(10);
 });
 
+// Метроном (30.11): «чтобы гитарист, который вступает без барабанщика, мог
+// по этой точке ориентироваться… только важно, чтобы этот метроном точно
+// нигде не съезжал».
+test("метроном: вспышка идёт по часам, темп запоминается у заметки, точка перетаскивается", async ({ page, hasTouch }, testInfo) => {
+  test.setTimeout(150_000);
+  const shot = (step: string) => page.screenshot({ path: `test-results/reader-beat-${testInfo.project.name}-${step}.png` });
+  page.on("pageerror", (e) => console.log(`[pageerror] ${e.message}\n${e.stack ?? ""}`));
+  const spaces = await (await page.request.get("/api/spaces")).json();
+  const id = await createNote(page, spaces[0].id, "Песня под метроном");
+  // Вступление длинное: метроном нужен как раз в нём, и отсчёт не кончится сам.
+  expect((await page.request.patch(`/api/items/${id}`, { data: { player: { intro: 90, duration: 300 } } })).ok()).toBeTruthy();
+  const savedPlayer = async () => (await (await page.request.get(`/api/items/${id}`)).json()).player;
+
+  await page.goto(`/?item=${id}`);
+  await expect(page.locator(".ProseMirror")).toContainText("Строка 1: ла-ла-ла", { timeout: 15_000 });
+  await page.waitForTimeout(1500); // коллаборация подключается
+  const { width: vw, height: vh } = page.viewportSize()!;
+  const box = async (loc: Locator) => (await loc.boundingBox())!;
+  const edge = page.getByTestId("reader-beat-edge");
+  const dot = page.getByTestId("reader-beat-dot");
+  const tempo = page.getByTestId("reader-tempo-value");
+  const toggle = page.getByTestId("reader-toggle");
+  const openSheet = async () => {
+    await page.getByRole("button", { name: "Настроить прокрутку" }).click();
+    const sheet = page.getByRole("dialog", { name: "Прокрутка" });
+    await expect(sheet).toBeVisible();
+    await page.waitForTimeout(400); // шторка выезжает
+    return sheet;
+  };
+  // Яркость вспышки за две секунды: кадр за кадром.
+  const levels = (testId: string) =>
+    page.evaluate(
+      (tid) =>
+        new Promise<number[]>((resolve) => {
+          const el = document.querySelector(`[data-testid="${tid}"]`) as HTMLElement;
+          const seen: number[] = [];
+          const until = performance.now() + 2000;
+          const frame = () => {
+            seen.push(Number(getComputedStyle(el).opacity));
+            if (performance.now() < until) requestAnimationFrame(frame);
+            else resolve(seen);
+          };
+          requestAnimationFrame(frame);
+        }),
+      testId,
+    );
+
+  await enterButton(page).click();
+  await expect(panel(page)).toBeVisible();
+
+  // Пока человек сам не включил, метронома на экране нет.
+  await expect(edge).toHaveCount(0);
+  await expect(dot).toHaveCount(0);
+  let sheet = await openSheet();
+  await expect(sheet.getByRole("button", { name: "Выкл" })).toHaveAttribute("aria-pressed", "true");
+  await expect(tempo).toHaveCount(0);
+
+  // Включили «Края экрана»: темпа у песни ещё нет.
+  await sheet.getByRole("button", { name: "Края экрана" }).click();
+  await expect(tempo).toHaveText("—");
+  await expect(sheet).toContainText("не задан");
+  await expect(sheet.getByRole("button", { name: "Без темпа" })).toHaveCount(0);
+
+  // «+» с незаданного — сразу 120; шаг — 1; удержание шагает само.
+  const faster = sheet.getByRole("button", { name: "Темп быстрее" });
+  const slower = sheet.getByRole("button", { name: "Темп медленнее" });
+  await faster.click();
+  await expect(tempo).toHaveText("120");
+  await slower.click();
+  await slower.click();
+  await expect(tempo).toHaveText("118");
+  const fb = await box(faster);
+  await page.mouse.move(fb.x + fb.width / 2, fb.y + fb.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(1000);
+  await page.mouse.up();
+  const held = Number(await tempo.textContent());
+  expect(held).toBeGreaterThanOrEqual(122);
+  await page.waitForTimeout(300);
+  expect(Number(await tempo.textContent())).toBe(held); // отпустили — остановилось
+
+  // Настучали: пять тапов через полсекунды — 120. Тапы шлёт сама страница
+  // по своим часам: мышь Playwright доходит до браузера то раньше, то позже
+  // (в одном прогоне выходило 88 и 128), и тест мерил бы её, а не метроном.
+  const tap = sheet.getByRole("button", { name: "Настучать темп" });
+  await tap.evaluate(
+    (el) =>
+      new Promise<void>((resolve) => {
+        const start = performance.now() + 50;
+        let sent = 0;
+        const tick = () => {
+          if (performance.now() >= start + sent * 500) {
+            el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", pointerId: 7, button: 0 }));
+            if (++sent === 5) return resolve();
+          }
+          setTimeout(tick, 1);
+        };
+        tick();
+      }),
+  );
+  const tapped = Number(await tempo.textContent());
+  expect(tapped).toBeGreaterThanOrEqual(116);
+  expect(tapped).toBeLessThanOrEqual(124);
+  // В шторке темп видно сразу: точка рядом с числом мигает.
+  await expect(page.getByTestId("reader-beat-preview")).toHaveAttribute("data-beat", /^\d+$/);
+
+  // «Без темпа» убирает его у заметки; дальше ставим ровно 120.
+  await sheet.getByRole("button", { name: "Без темпа" }).click();
+  await expect(tempo).toHaveText("—");
+  await expect.poll(async () => (await savedPlayer()).bpm, { timeout: 6000 }).toBeNull();
+  await faster.click();
+  await expect(tempo).toHaveText("120");
+  // Шторка целиком на экране, до «Готово» можно добраться и на телефоне.
+  expect((await box(sheet)).y).toBeGreaterThanOrEqual(0);
+  expect((await box(sheet)).y + (await box(sheet)).height).toBeLessThanOrEqual(vh + 1);
+  // На маленьком телефоне шторка прокручивается, но «Готово» всегда под рукой.
+  const done = await box(sheet.getByRole("button", { name: "Готово" }));
+  expect(done.y + done.height).toBeLessThanOrEqual(vh);
+  await shot("1-sheet");
+  await sheet.getByRole("button", { name: "Готово" }).click();
+  await expect(sheet).toHaveCount(0);
+  await expect.poll(savedPlayer).toEqual({ intro: 90, duration: 300, bpm: 120 });
+  await expect(page.getByTestId("reader-tempo")).toHaveText("120 уд/мин");
+
+  // До пуска края не мигают.
+  await expect(edge).toHaveCount(1);
+  await expect(edge).not.toHaveAttribute("data-beat", /\d/);
+  expect(await edge.evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
+  // Рамка — не помеха тапам: под ней по-прежнему текст.
+  expect(await edge.evaluate((el) => getComputedStyle(el).pointerEvents)).toBe("none");
+
+  // Пуск: идёт вступление, текст стоит, а метроном уже мигает — и по часам.
+  // Семь секунд записываем, когда пришла каждая доля, и сверяем с ровной
+  // сеткой в полсекунды: ни одна не должна уйти от своего места.
+  await toggle.click();
+  await expect(page.getByTestId("reader-countdown")).toBeVisible();
+  const beats = await page.evaluate(
+    () =>
+      new Promise<{ t: number; i: number }[]>((resolve) => {
+        const el = document.querySelector('[data-testid="reader-beat-edge"]') as HTMLElement;
+        const seen: { t: number; i: number }[] = [];
+        const observer = new MutationObserver(() => {
+          if (el.dataset.beat !== undefined) seen.push({ t: performance.now(), i: Number(el.dataset.beat) });
+        });
+        observer.observe(el, { attributes: true, attributeFilter: ["data-beat"] });
+        setTimeout(() => {
+          observer.disconnect();
+          resolve(seen);
+        }, 7000);
+      }),
+  );
+  expect(beats.length).toBeGreaterThanOrEqual(12);
+  // Доля показывается первым кадром после своего момента: раньше сетки она
+  // прийти не может, позже — на сколько опоздал кадр (тестовая машина занята,
+  // WebKit под нагрузкой замирал на треть секунды). Поэтому сетку ставим по
+  // самой точной доле и проверяем главное: опоздания не копятся — во второй
+  // половине записи сетка там же, где в первой.
+  const raw = beats.map((b) => b.t - b.i * 500);
+  const late = raw.map((v) => v - Math.min(...raw));
+  const sorted = [...late].sort((x, y) => x - y);
+  const half = Math.floor(raw.length / 2);
+  const drift = Math.min(...raw.slice(half)) - Math.min(...raw.slice(0, half));
+  console.log(
+    `[beat] ${testInfo.project.name}: долей ${beats.length}, опоздание медиана ${sorted[half].toFixed(1)} мс, ` +
+      `худшее ${sorted[sorted.length - 1].toFixed(1)} мс, уход сетки ${drift.toFixed(1)} мс`,
+  );
+  expect(Math.abs(drift)).toBeLessThan(35); // два кадра: доля падает ровно на границу кадра
+  expect(sorted[half]).toBeLessThan(60);
+  expect(sorted[sorted.length - 1]).toBeLessThan(450); // долю не проспали целиком
+  // Доли идут подряд, и за семь секунд их столько, сколько положено на 120.
+  for (let k = 1; k < beats.length; k++) expect(beats[k].i - beats[k - 1].i).toBe(1);
+  expect(beats.length).toBeLessThanOrEqual(15);
+  // Вспышка настоящая: загорается и гаснет до темноты.
+  const edgeLevels = await levels("reader-beat-edge");
+  expect(Math.max(...edgeLevels)).toBeGreaterThan(0.6);
+  expect(Math.min(...edgeLevels)).toBe(0);
+  // Вступление при этом идёт своим чередом: текст стоит.
+  await expect(page.getByTestId("reader-countdown")).toBeVisible();
+  expect(await scrollTop(page)).toBeLessThanOrEqual(2);
+
+  // Пауза гасит метроном, новый пуск начинает с удара.
+  await expect(panel(page)).toBeHidden({ timeout: 6000 });
+  await tapText(page, hasTouch);
+  await expect(panel(page)).toBeVisible();
+  await toggle.click();
+  await expect(edge).not.toHaveAttribute("data-beat", /\d/);
+  expect(await edge.evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
+  // Как выглядит удар: на паузе зажигаем рамку вручную и снимаем.
+  await edge.evaluate((el) => ((el as HTMLElement).style.opacity = "1"));
+  await shot("2-edge-flash");
+  await page.evaluate(() => document.documentElement.classList.add("dark"));
+  await shot("2-edge-flash-dark");
+  await page.evaluate(() => document.documentElement.classList.remove("dark"));
+  await edge.evaluate((el) => ((el as HTMLElement).style.opacity = "0"));
+  await toggle.click();
+  await expect(edge).toHaveAttribute("data-beat", /^[0-2]$/);
+  await toggle.click(); // пауза
+
+  // «Точка» вместо краёв: стоит в правом верхнем углу под шапкой.
+  sheet = await openSheet();
+  await sheet.getByRole("button", { name: "Точка" }).click();
+  await sheet.getByRole("button", { name: "Готово" }).click();
+  await expect(edge).toHaveCount(0);
+  await expect(dot).toBeVisible();
+  await page.waitForTimeout(300); // поле доезжает
+  const home = await box(dot);
+  const bar = await box(top(page));
+  expect(home.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+  expect(home.x + home.width).toBeLessThanOrEqual(vw - 11);
+  expect(home.x + home.width).toBeGreaterThanOrEqual(vw - 14);
+
+  // Перетащили к левому краю, на середину высоты: встала там и запомнила место.
+  await page.mouse.move(home.x + home.width / 2, home.y + home.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(vw / 2, vh / 3, { steps: 5 });
+  await page.mouse.move(2, vh / 2 - 40, { steps: 8 });
+  await page.mouse.up();
+  const moved = await box(dot);
+  expect(moved.x).toBeGreaterThanOrEqual(11);
+  expect(moved.x).toBeLessThanOrEqual(14);
+  await page.keyboard.press("Escape");
+  await expect(top(page)).toHaveCount(0);
+  await enterButton(page).click();
+  await expect(panel(page)).toBeVisible();
+  // Выбор «Точка» и её место — на устройстве; темп пришёл с заметки.
+  await expect(dot).toBeVisible();
+  await expect(page.getByTestId("reader-tempo")).toHaveText("120 уд/мин");
+  await page.waitForTimeout(300);
+  const again = await box(dot);
+  expect(Math.abs(again.x - moved.x)).toBeLessThanOrEqual(2);
+  expect(Math.abs(again.y - moved.y)).toBeLessThanOrEqual(2);
+
+  // Пуск — точка мигает; до пуска она потухшая, но на месте.
+  const light = page.getByTestId("reader-beat-light");
+  expect(await light.evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
+  await toggle.click();
+  await expect(light).toHaveAttribute("data-beat", /^\d+$/);
+  const dotLevels = await levels("reader-beat-light");
+  expect(Math.max(...dotLevels)).toBeGreaterThan(0.6);
+  expect(Math.min(...dotLevels)).toBe(0);
+  await expect(panel(page)).toBeHidden({ timeout: 6000 });
+  await page.waitForTimeout(3000); // подсказка «тап по экрану» уходит
+  await shot("3-dot");
+
+  // «Выкл» убирает метроном с этого устройства, темп у заметки остаётся.
+  await tapText(page, hasTouch);
+  await expect(panel(page)).toBeVisible();
+  sheet = await openSheet();
+  await sheet.getByRole("button", { name: "Выкл" }).click();
+  await expect(tempo).toHaveCount(0);
+  await sheet.getByRole("button", { name: "Готово" }).click();
+  await expect(dot).toHaveCount(0);
+  await expect(edge).toHaveCount(0);
+  await expect(page.getByTestId("reader-tempo")).toHaveCount(0);
+  await page.waitForTimeout(1200);
+  expect((await savedPlayer()).bpm).toBe(120);
+});
+
 test("публичная страница: гость включает размер, полный экран и плеер с настройкой автора", async ({ page: owner, browser }, testInfo) => {
   test.setTimeout(120_000);
 
@@ -326,7 +584,7 @@ test("публичная страница: гость включает разм�
   const guest = await browser.newContext({ storageState: { cookies: [], origins: [] } });
   try {
     const id = await createNote(owner, space.id, "Песня для гостей");
-    expect((await owner.request.patch(`/api/items/${id}`, { data: { player: { intro: 0, duration: 10 } } })).ok()).toBeTruthy();
+    expect((await owner.request.patch(`/api/items/${id}`, { data: { player: { intro: 0, duration: 10, bpm: 96 } } })).ok()).toBeTruthy();
     const share = await (await owner.request.post(`/api/items/${id}/share`, { data: { single_use: false } })).json();
     expect(share.share_token).toBeTruthy();
 
@@ -383,15 +641,23 @@ test("публичная страница: гость включает разм�
     await page.waitForTimeout(400); // шторка выезжает
     await sheet.getByRole("button", { name: "Песня длиннее" }).click();
     await expect(page.getByTestId("reader-total-value")).toHaveText("0:15");
+    // Метроном: темп гостю достался от автора, включить вспышку он решает сам.
+    await expect(page.getByTestId("reader-tempo-value")).toHaveCount(0);
+    await sheet.getByRole("button", { name: "Края экрана" }).click();
+    await expect(page.getByTestId("reader-tempo-value")).toHaveText("96");
+    await sheet.getByRole("button", { name: "Темп быстрее" }).click();
+    await expect(page.getByTestId("reader-tempo-value")).toHaveText("97");
     await sheet.getByRole("button", { name: "Готово" }).click();
     await expect(page.getByTestId("reader-total")).toHaveText("0:15");
+    await expect(page.getByTestId("reader-tempo")).toHaveText("97 уд/мин");
     await page.waitForTimeout(1200);
     expect(writes).toEqual([]);
-    expect((await (await owner.request.get(`/api/items/${id}`)).json()).player).toEqual({ intro: 0, duration: 10 });
+    expect((await (await owner.request.get(`/api/items/${id}`)).json()).player).toEqual({ intro: 0, duration: 10, bpm: 96 });
 
-    // Пуск после конца — с начала.
+    // Пуск после конца — с начала, и края экрана мигают в такт.
     await page.getByTestId("reader-toggle").click();
     await expect.poll(() => scrollTop(page)).toBeLessThan(end.max / 2);
+    await expect(page.getByTestId("reader-beat-edge")).toHaveAttribute("data-beat", /^\d+$/);
     await page.getByTestId("reader-toggle").click();
 
     await page.getByRole("button", { name: "Выйти из полного экрана" }).click();

@@ -463,7 +463,9 @@ async def update_item(
                 properties.pop("vault", None)
         if "player" in fields:
             if payload.player:
-                properties["player"] = payload.player.model_dump()
+                # Незаданный темп не пишем вовсе: настройка без метронома
+                # остаётся той же парой чисел, что и раньше.
+                properties["player"] = payload.player.model_dump(exclude_none=True)
             else:
                 properties.pop("player", None)
         item.properties = properties

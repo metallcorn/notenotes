@@ -467,15 +467,80 @@ async def test_player_settings_roundtrip_and_reset(auth_client):
 
     r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220}})
     assert r.status_code == 200
-    assert r.json()["player"] == {"intro": 15, "duration": 220}
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None}
 
     # Настройка — не правка текста: версий не добавляет, остальное не трогает.
     r = await auth_client.get(f"/api/items/{item_id}/versions")
     assert r.json() == []
     r = await auth_client.patch(f"/api/items/{item_id}", json={"pinned": True})
-    assert r.json()["player"] == {"intro": 15, "duration": 220}
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None}
 
     r = await auth_client.patch(f"/api/items/{item_id}", json={"player": None})
+    assert r.status_code == 200 and r.json()["player"] is None
+
+
+async def test_player_tempo_roundtrip_and_removal(auth_client, db_session):
+    """Темп для метронома живёт в той же настройке. Клиент шлёт её целиком:
+    пришла без темпа — темп убран, а не «оставлен как был»."""
+    import uuid
+
+    from app.models import Item
+
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "bpm": 96}})
+    assert r.status_code == 200
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96}
+    r = await auth_client.get(f"/api/items/{item_id}")
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96}
+    # Темп — тоже настройка, а не правка текста.
+    r = await auth_client.get(f"/api/items/{item_id}/versions")
+    assert r.json() == []
+
+    for without in ({"intro": 15, "duration": 220}, {"intro": 15, "duration": 220, "bpm": None}):
+        await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "bpm": 96}})
+        r = await auth_client.patch(f"/api/items/{item_id}", json={"player": without})
+        assert r.status_code == 200
+        assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None}
+        # В базе незаданного темпа нет вовсе — та же пара чисел, что до метронома.
+        item = await db_session.get(Item, uuid.UUID(item_id), populate_existing=True)
+        assert item.properties["player"] == {"intro": 15, "duration": 220}
+
+
+async def test_player_tempo_validation(auth_client):
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+
+    for bad in (29, 301, 0, -120, 96.5, "быстро"):
+        r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 0, "duration": 200, "bpm": bad}})
+        assert r.status_code == 422, bad
+    for ok in (30, 300):
+        r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 0, "duration": 200, "bpm": ok}})
+        assert r.status_code == 200 and r.json()["player"]["bpm"] == ok, ok
+
+
+async def test_broken_tempo_in_properties_reads_as_unset(auth_client, db_session):
+    """Битый темп в базе не должен ронять выдачу заметки."""
+    import uuid
+
+    from sqlalchemy import update
+
+    from app.models import Item
+
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+    await db_session.execute(
+        update(Item)
+        .where(Item.id == uuid.UUID(item_id))
+        .values(properties={"player": {"intro": 15, "duration": 220, "bpm": 9000}})
+    )
+    await db_session.commit()
+
+    r = await auth_client.get(f"/api/items/{item_id}")
     assert r.status_code == 200 and r.json()["player"] is None
 
 

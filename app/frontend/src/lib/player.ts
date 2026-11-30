@@ -7,11 +7,15 @@
 // (к этому моменту текст доезжает до конца). Скорость получается сама, и на
 // другом экране или с другим размером шрифта подстраивается без настройки.
 
+import { normalizeBpm } from "./metronome";
+
 export interface PlayerSettings {
   /** Секунды, пока текст стоит. */
   intro: number;
   /** Секунды от старта до конца текста, вместе со вступлением. */
   duration: number;
+  /** Темп песни для метронома (lib/metronome.ts), уд/мин. Нет — не задан. */
+  bpm?: number | null;
 }
 
 export const DEFAULT_PLAYER: PlayerSettings = { intro: 15, duration: 210 };
@@ -30,11 +34,14 @@ export function normalizePlayer(raw: Partial<PlayerSettings> | null | undefined)
   const num = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : fallback);
   const duration = clamp(num(raw?.duration, DEFAULT_PLAYER.duration), MIN_SCROLL, MAX_DURATION);
   const intro = clamp(num(raw?.intro, DEFAULT_PLAYER.intro), 0, Math.min(MAX_INTRO, duration - MIN_SCROLL));
-  return { intro, duration };
+  // Незаданный темп — это отсутствие поля, а не null: так настройка без
+  // метронома остаётся той же парой чисел, что и раньше.
+  const bpm = normalizeBpm(raw?.bpm);
+  return bpm === null ? { intro, duration } : { intro, duration, bpm };
 }
 
 export const samePlayer = (a: PlayerSettings, b: PlayerSettings): boolean =>
-  a.intro === b.intro && a.duration === b.duration;
+  a.intro === b.intro && a.duration === b.duration && (a.bpm ?? null) === (b.bpm ?? null);
 
 // Шаг по сетке в 5 секунд: вступление, пойманное тапом («0:03»), следующим
 // нажатием встаёт на ровное число, а не становится 0:08.

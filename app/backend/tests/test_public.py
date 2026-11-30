@@ -165,9 +165,15 @@ async def test_public_view_carries_player_settings_and_nothing_else(auth_client,
     r = await client.get(f"/api/public/{token}")
     assert r.status_code == 200
     body = r.json()
-    assert body["player"] == {"intro": 15, "duration": 220}
-    # Схема остаётся узкой: из properties наружу — только эти два числа.
+    assert body["player"] == {"intro": 15, "duration": 220, "bpm": None}
+    # Схема остаётся узкой: из properties наружу — только настройка плеера.
     assert set(body) == {"title", "content", "updated_at", "player"}
+
+    # Темп для метронома — часть той же настройки: гость видит и его.
+    await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "bpm": 96}})
+    r = await client.get(f"/api/public/{token}")
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96}
+    assert set(r.json()) == {"title", "content", "updated_at", "player"}
 
 
 async def test_public_view_without_player_settings(auth_client, client):

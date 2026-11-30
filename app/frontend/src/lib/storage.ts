@@ -2,6 +2,8 @@
 // данных на бэкенде, живёт только в браузере. localStorage, а не react-query
 // cache: должно переживать перезагрузку страницы.
 
+import { BEAT_LOOKS, type BeatLook } from "./metronome";
+
 const PREFIX = "notenotes:";
 
 function read<T>(key: string, fallback: T): T {
@@ -25,6 +27,12 @@ function write(key: string, value: unknown): void {
 export interface FloatPos {
   x: number;
   y: number;
+}
+
+function readFloatPos(key: string): FloatPos | null {
+  const v = read<Partial<FloatPos> | null>(key, null);
+  const ok = (n: unknown): n is number => typeof n === "number" && n >= 0 && n <= 1;
+  return v && ok(v.x) && ok(v.y) ? { x: v.x, y: v.y } : null;
 }
 
 export interface ActiveSelection {
@@ -86,12 +94,20 @@ export const uiStorage = {
   // Куда человек перетащил отсчёт вступления — чтобы тот не закрывал ему
   // текст. Доли свободного места экрана (0…1), а не пиксели: место то же и
   // после поворота телефона. Пусто — отсчёт стоит внизу по центру.
-  getReaderCountdownPos: (): FloatPos | null => {
-    const v = read<Partial<FloatPos> | null>("readerCountdownPos", null);
-    const ok = (n: unknown): n is number => typeof n === "number" && n >= 0 && n <= 1;
-    return v && ok(v.x) && ok(v.y) ? { x: v.x, y: v.y } : null;
-  },
+  getReaderCountdownPos: (): FloatPos | null => readFloatPos("readerCountdownPos"),
   setReaderCountdownPos: (v: FloatPos): void => write("readerCountdownPos", v),
+
+  // Метроном плеера (lib/metronome.ts). Темп — настройка песни и лежит в
+  // заметке, а показывать ли его и как — дело устройства: гитаристу нужны
+  // мигающие края, вокалисту с тем же текстом они мешают.
+  getReaderBeatLook: (): BeatLook => {
+    const v = read<unknown>("readerBeatLook", "off");
+    return BEAT_LOOKS.find((look) => look === v) ?? "off";
+  },
+  setReaderBeatLook: (v: BeatLook): void => write("readerBeatLook", v),
+  // Куда перетащили точку метронома. Пусто — правый верхний угол.
+  getReaderBeatPos: (): FloatPos | null => readFloatPos("readerBeatPos"),
+  setReaderBeatPos: (v: FloatPos): void => write("readerBeatPos", v),
 
   // Тот же переключатель ширины, что у заметок, но отдельная настройка —
   // ширина чата с ассистентом не обязана совпадать с шириной заметок.

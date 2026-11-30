@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useReducer, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { GripVertical, Maximize, Minimize, Pause, Play, SkipBack, SlidersHorizontal } from "lucide-react";
 import { t } from "../i18n";
 import { uiStorage, type FloatPos } from "../lib/storage";
+import { BEAT_LOOKS, MAX_BPM, MIN_BPM, pushTap, stepBpm, tapTempo, withBpm, type BeatLook } from "../lib/metronome";
+import { floatStyle, useFloatDrag } from "../lib/useFloatDrag";
+import { useHoldRepeat } from "../lib/useHoldRepeat";
 import {
   formatClock,
   formatCountdown,
@@ -15,12 +18,15 @@ import {
   withIntro,
   type PlayerSettings,
 } from "../lib/player";
+import BeatPulse from "./BeatPulse";
 import ContentScaleButton from "./ContentScaleControl";
 
 // Полный экран и плеер (просьба 29.11: «на репетиции — чтобы видеть текст»).
 // На экране остаётся только заметка; тап показывает кнопки, через три секунды
 // они прячутся сами. Плеер прокручивает текст так, чтобы он доехал до конца
-// к концу песни (арифметика — lib/player.ts).
+// к концу песни (арифметика — lib/player.ts). Метроном (просьба 30.11:
+// «гитарист вступает без барабанщика») мигает в темпе песни, пока плеер идёт:
+// рамкой по краям экрана или точкой — lib/metronome.ts, BeatPulse.
 //
 // Компонент ничего не знает про редактор: ему дают прокручиваемый контейнер,
 // и он двигает его scrollTop. Поэтому один и тот же режим работает и в
@@ -29,10 +35,10 @@ import ContentScaleButton from "./ContentScaleControl";
 const HIDE_MS = 3000;
 const NOTE_MS = 2600;
 const SAVE_DEBOUNCE_MS = 800;
-// Палец на отсчёте сдвинулся дальше — это перетаскивание, а не тап.
-const DRAG_PX = 8;
 // Отсчёт, пока его не двигали: внизу по центру.
 const COUNTDOWN_HOME: FloatPos = { x: 0.5, y: 1 };
+// Точка метронома — в правом верхнем углу: текст песни прижат к левому краю.
+const BEAT_HOME: FloatPos = { x: 1, y: 0 };
 // Тап по этим элементам — действие с ними, а не «показать/спрятать кнопки».
 const INTERACTIVE = "a,button,input,textarea,select,summary,label,video,audio,[role=button]";
 
@@ -150,7 +156,7 @@ export default function ReaderMode({
   const [sheet, setSheetState] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [hint, setHint] = useState(false);
-  const [countdownPos, setCountdownPos] = useState<FloatPos | null>(() => uiStorage.getReaderCountdownPos());
+  const [look, setLook] = useState<BeatLook>(() => uiStorage.getReaderBeatLook());
   // Часы тикают в ref'ах, а не в state: иначе кадр прокрутки перерисовывал
   // бы панель 60 раз в секунду. repaint — раз в 200 мс.
   const [, repaint] = useReducer((n: number) => n + 1, 0);
@@ -170,11 +176,9 @@ export default function ReaderMode({
   const saveTimer = useRef<ReturnType<typeof setTimeout>>();
   const saved = useRef(cfg);
   const topRef = useRef<HTMLDivElement>(null);
-  const countdownArea = useRef<HTMLDivElement>(null);
-  // Идущее перетаскивание отсчёта: где палец взял плашку и сдвинул ли её.
-  const drag = useRef<{ id: number; x: number; y: number; dx: number; dy: number; moved: boolean } | null>(null);
+  const floatArea = useRef<HTMLDivElement>(null);
   const swallowClickUntil = useRef(0);
-  const countdownPosRef = useRef(countdownPos);
+  const taps = useRef<number[]>([]);
   const onSaveRef = useRef(onSave);
   const onExitRef = useRef(onExit);
   onSaveRef.current = onSave;
@@ -242,14 +246,15 @@ export default function ReaderMode({
   // Настройку поменял кто-то другой (или пришёл ответ сервера) — берём её.
   const incomingIntro = settings?.intro;
   const incomingDuration = settings?.duration;
+  const incomingBpm = settings?.bpm;
   useEffect(() => {
     if (incomingIntro === undefined || incomingDuration === undefined) return;
-    const next = normalizePlayer({ intro: incomingIntro, duration: incomingDuration });
+    const next = normalizePlayer({ intro: incomingIntro, duration: incomingDuration, bpm: incomingBpm });
     if (samePlayer(next, saved.current)) return;
     saved.current = next;
     cfgRef.current = next;
     setCfg(next);
-  }, [incomingIntro, incomingDuration]);
+  }, [incomingIntro, incomingDuration, incomingBpm]);
 
   useEffect(() => {
     arm();
@@ -540,58 +545,47 @@ export default function ReaderMode({
     };
   }, []);
 
-  // Отсчёт вступления можно утащить туда, где он не закрывает текст (жалоба
-  // 29.11: «думал, он плавающий»). Короткое касание остаётся тапом «слова
-  // пошли»; сдвиг дальше DRAG_PX — перетаскивание.
-  const onCountdownDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, dx: e.clientX - rect.left, dy: e.clientY - rect.top, moved: false };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // указателя уже нет — доедем без захвата
-    }
-  };
-  const onCountdownMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    const d = drag.current;
-    const area = countdownArea.current;
-    if (!d || d.id !== e.pointerId || !area) return;
-    if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < DRAG_PX) return;
-    d.moved = true;
-    const box = area.getBoundingClientRect();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const along = (pointer: number, grab: number, start: number, room: number) =>
-      room > 0 ? Math.min(1, Math.max(0, (pointer - grab - start) / room)) : 0.5;
-    const next = {
-      x: along(e.clientX, d.dx, box.left, box.width - rect.width),
-      y: along(e.clientY, d.dy, box.top, box.height - rect.height),
-    };
-    countdownPosRef.current = next;
-    setCountdownPos(next);
-  };
-  // «Слова пошли» срабатывает на отпускание, а не на click: тап сразу после
-  // перетаскивания Chrome за щелчок не считает (click не приходит вовсе), а
-  // секунда тут важна — по ней запоминается вступление.
-  const onCountdownUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    const d = drag.current;
-    if (!d || d.id !== e.pointerId) return;
-    drag.current = null;
-    if (d.moved) {
-      if (countdownPosRef.current) uiStorage.setReaderCountdownPos(countdownPosRef.current);
-      return;
-    }
-    if (e.type !== "pointerup") return;
-    // Плашка исчезает раньше, чем браузер досылает click, и тот достаётся
-    // тексту под ней — а там он показал бы или спрятал кнопки.
-    swallowClickUntil.current = performance.now() + 500;
-    skipIntro();
-  };
+  // Отсчёт вступления можно утащить туда, где он не закрывает текст
+  // (lib/useFloatDrag.ts). Короткое касание — «слова пошли».
+  const countdownDrag = useFloatDrag<HTMLButtonElement>({
+    area: floatArea,
+    load: uiStorage.getReaderCountdownPos,
+    save: uiStorage.setReaderCountdownPos,
+    onTap: () => {
+      // Плашка исчезает раньше, чем браузер досылает click, и тот достаётся
+      // тексту под ней — а там он показал бы или спрятал кнопки.
+      swallowClickUntil.current = performance.now() + 500;
+      skipIntro();
+    },
+  });
   // Щелчок без указателя — это Enter или пробел с клавиатуры.
   const onCountdownClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
     if (e.detail === 0) skipIntro();
   };
-  const pillPos = countdownPos ?? COUNTDOWN_HOME;
+  // Точка метронома ездит по тому же полю; тап по ней ничего не делает.
+  const beatDrag = useFloatDrag<HTMLDivElement>({
+    area: floatArea,
+    load: uiStorage.getReaderBeatPos,
+    save: uiStorage.setReaderBeatPos,
+  });
+
+  const chooseLook = (next: BeatLook) => {
+    setLook(next);
+    uiStorage.setReaderBeatLook(next);
+  };
+  const slowerTempo = useHoldRepeat(() => apply(stepBpm(cfgRef.current, -1)));
+  const fasterTempo = useHoldRepeat(() => apply(stepBpm(cfgRef.current, 1)));
+  // Темп тапами: со второго тапа он уже есть, дальше уточняется. Момент
+  // тапа — время самого события, а не его обработки: занятая страница
+  // обрабатывает касание с опозданием, и темп выходил бы неровным.
+  const tapBeat = (at: number) => {
+    taps.current = pushTap(taps.current, at > 0 ? at : performance.now());
+    const bpm = tapTempo(taps.current);
+    if (bpm !== null) apply(withBpm(cfgRef.current, bpm));
+  };
+  // Метроном идёт, пока идёт плеер, — и во вступлении тоже: ради него всё и
+  // затевалось. Каждый пуск начинает с удара.
+  const beatOn = look !== "off" && !!cfg.bpm;
 
   const el = scrollRef.current;
   const atTop = !el || el.scrollTop <= 2;
@@ -634,44 +628,69 @@ export default function ReaderMode({
         </div>
       )}
 
-      {phase === "intro" && (
-        // Поле, по которому ездит отсчёт: весь экран, а пока видны кнопки
-        // или подсказка — без них, чтобы плашка их не закрывала. Место
-        // плашки — доля свободного места поля, поэтому за край она не уходит.
+      {/* На телефоне свечение уже: текст начинается в 14 px от края, и широкая
+          вспышка ложилась бы на первые буквы каждой строки. */}
+      {beatOn && look === "edge" && (
+        <BeatPulse
+          bpm={cfg.bpm}
+          active={running}
+          testId="reader-beat-edge"
+          className="pointer-events-none fixed inset-0 z-[69] shadow-[inset_0_0_0_5px_rgb(var(--color-brand)),inset_0_0_18px_5px_rgb(var(--color-brand)/0.55)] sm:shadow-[inset_0_0_0_6px_rgb(var(--color-brand)),inset_0_0_44px_14px_rgb(var(--color-brand)/0.6)]"
+        />
+      )}
+
+      {(phase === "intro" || (beatOn && look === "dot")) && (
+        // Поле, по которому ездят плавающие плашки — отсчёт вступления и
+        // точка метронома: весь экран, а пока видны кнопки или подсказка —
+        // без них, чтобы плашки их не закрывали. Место плашки — доля
+        // свободного места поля, поэтому за край она не уходит.
         <div
-          ref={countdownArea}
+          ref={floatArea}
           className={`pointer-events-none fixed inset-x-3 z-[70] transition-[top,bottom] duration-200 ${
             shown
               ? "bottom-[calc(206px+var(--safe-bottom))] top-[calc(84px+var(--safe-top))]"
               : `top-[calc(12px+var(--safe-top))] ${hint ? "bottom-[calc(92px+var(--safe-bottom))]" : "bottom-[calc(20px+var(--safe-bottom))]"}`
           }`}
         >
-          <button
-            type="button"
-            onClick={onCountdownClick}
-            onPointerDown={onCountdownDown}
-            onPointerMove={onCountdownMove}
-            onPointerUp={onCountdownUp}
-            onPointerCancel={onCountdownUp}
-            aria-label={t("reader.countdownAria")}
-            title={t("reader.countdownDrag")}
-            data-testid="reader-countdown"
-            style={{
-              left: `${pillPos.x * 100}%`,
-              top: `${pillPos.y * 100}%`,
-              transform: `translate(${-pillPos.x * 100}%, ${-pillPos.y * 100}%)`,
-            }}
-            className="pointer-events-auto absolute flex max-w-full cursor-grab touch-none select-none items-center gap-3 rounded-full bg-nav py-2.5 pl-3 pr-2.5 text-left text-nav-text shadow-nav active:cursor-grabbing"
-          >
-            <span className="flex h-11 min-w-[62px] items-center justify-center rounded-full bg-lime px-2.5 text-xl font-extrabold tabular-nums text-on-lime">
-              {formatCountdown(cfg.intro - introElapsed.current)}
-            </span>
-            <span className="flex min-w-0 flex-col gap-px">
-              <span className="truncate text-sm font-extrabold">{t("reader.countdownTitle")}</span>
-              <span className="truncate text-xs font-semibold text-nav-muted">{t("reader.countdownSkip")}</span>
-            </span>
-            <GripVertical size={18} strokeWidth={2.2} aria-hidden className="shrink-0 text-nav-muted" />
-          </button>
+          {beatOn && look === "dot" && (
+            <div
+              {...beatDrag.handlers}
+              title={t("reader.beatDrag")}
+              data-testid="reader-beat-dot"
+              style={floatStyle(beatDrag.pos ?? BEAT_HOME)}
+              className="pointer-events-auto absolute flex h-12 w-12 cursor-grab touch-none select-none items-center justify-center rounded-full bg-nav shadow-nav active:cursor-grabbing"
+            >
+              {/* Потухшая точка видна и между ударами, и пока плеер стоит: её можно найти и переставить. */}
+              <span aria-hidden className="absolute h-7 w-7 rounded-full bg-white/15" />
+              <BeatPulse
+                bpm={cfg.bpm}
+                active={running}
+                testId="reader-beat-light"
+                className="relative h-7 w-7 rounded-full bg-lime shadow-[0_0_14px_5px_rgb(var(--color-lime)/0.65)]"
+              />
+            </div>
+          )}
+          {phase === "intro" && (
+            <button
+              type="button"
+              onClick={onCountdownClick}
+              {...countdownDrag.handlers}
+              aria-label={t("reader.countdownAria")}
+              title={t("reader.countdownDrag")}
+              data-testid="reader-countdown"
+              style={floatStyle(countdownDrag.pos ?? COUNTDOWN_HOME)}
+              className="pointer-events-auto absolute flex max-w-full cursor-grab touch-none select-none items-center gap-3 rounded-full bg-nav py-2.5 pl-3 pr-2.5 text-left text-nav-text shadow-nav active:cursor-grabbing"
+            >
+              <span className="flex h-11 min-w-[62px] items-center justify-center rounded-full bg-lime px-2.5 text-xl font-extrabold tabular-nums text-on-lime">
+                {formatCountdown(cfg.intro - introElapsed.current)}
+              </span>
+              <span className="flex min-w-0 flex-col gap-px">
+                <span className="truncate text-sm font-extrabold">{t("reader.countdownTitle")}</span>
+                <span className="truncate text-xs font-semibold text-nav-muted">{t("reader.countdownSkip")}</span>
+              </span>
+              <GripVertical size={18} strokeWidth={2.2} aria-hidden className="shrink-0 text-nav-muted" />
+            </button>
+          )}
         </div>
       )}
 
@@ -711,8 +730,15 @@ export default function ReaderMode({
             {formatClock(cfg.duration)}
           </span>
         </div>
-        <div className="pl-[50px] pr-1.5 pt-1 text-[11px] font-bold text-nav-muted">
-          {cfg.intro > 0 ? t("reader.introCaption", { time: formatClock(cfg.intro) }) : t("reader.noIntro")}
+        <div className="flex gap-2 pl-[50px] pr-1.5 pt-1 text-[11px] font-bold text-nav-muted">
+          <span className="min-w-0 flex-1 truncate">
+            {cfg.intro > 0 ? t("reader.introCaption", { time: formatClock(cfg.intro) }) : t("reader.noIntro")}
+          </span>
+          {beatOn && (
+            <span className="shrink-0 tabular-nums" data-testid="reader-tempo">
+              {t("reader.tempoCaption", { bpm: cfg.bpm ?? 0 })}
+            </span>
+          )}
         </div>
         <div className="mt-2.5 flex items-center gap-1.5">
           <button type="button" onClick={restart} title={t("reader.restart")} aria-label={t("reader.restart")} className={`${panelButton} w-11 shrink-0`}>
@@ -750,7 +776,7 @@ export default function ReaderMode({
             role="dialog"
             aria-modal="true"
             aria-label={t("reader.sheet.title")}
-            className="sheet-in w-full max-w-[520px] rounded-t-[28px] bg-surface px-5 pb-[max(24px,var(--safe-bottom))] pt-2.5 shadow-xl sm:rounded-[28px] sm:pb-6 sm:pt-5"
+            className="sheet-in max-h-[calc(100dvh-16px-var(--safe-top))] w-full max-w-[520px] overflow-y-auto overscroll-contain rounded-t-[28px] bg-surface px-5 pt-2.5 shadow-xl sm:rounded-[28px] sm:pt-5"
           >
             <div className="mx-auto mb-4 h-[5px] w-11 rounded-full bg-muted-active sm:hidden" aria-hidden />
             <div className="text-[22px] font-extrabold tracking-tight text-primary">{t("reader.sheet.title")}</div>
@@ -816,13 +842,99 @@ export default function ReaderMode({
               {t(shared ? "reader.sheet.summaryShared" : "reader.sheet.summaryLocal", { time: formatClock(scrollSeconds(cfg)) })}
             </div>
 
-            <button
-              type="button"
-              onClick={closeSheet}
-              className="mt-4 h-[52px] w-full rounded-full bg-accent text-[15px] font-extrabold text-on-accent"
-            >
-              {t("reader.sheet.done")}
-            </button>
+            <div className="mt-6 border-t pt-5">
+              <div className="text-base font-extrabold text-primary">{t("reader.sheet.beat")}</div>
+              <div className="mt-0.5 text-[13px] font-semibold text-subtle">{t("reader.sheet.beatHint")}</div>
+              <div role="group" aria-label={t("reader.sheet.beat")} className="mt-3 grid grid-cols-3 gap-1 rounded-2xl bg-muted p-1">
+                {BEAT_LOOKS.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    aria-pressed={look === option}
+                    onClick={() => chooseLook(option)}
+                    className={`h-10 rounded-xl text-sm font-extrabold ${look === option ? "bg-surface text-primary shadow-card" : "text-subtle"}`}
+                  >
+                    {t(`reader.sheet.beat.${option}`)}
+                  </button>
+                ))}
+              </div>
+
+              {look !== "off" && (
+                <>
+                  <div className="mt-[18px] flex items-center gap-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-base font-extrabold text-primary">
+                        {t("reader.sheet.tempo")}
+                        {/* Пока шторка открыта, темп видно сразу: точка мигает так же, как будет на экране. */}
+                        <span className="relative flex h-3 w-3" aria-hidden>
+                          <span className="absolute inset-0 rounded-full bg-muted-active" />
+                          <BeatPulse bpm={cfg.bpm} active testId="reader-beat-preview" className="relative h-3 w-3 rounded-full bg-brand" />
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[13px] font-semibold text-subtle">
+                        {t(cfg.bpm ? "reader.sheet.tempoHint" : "reader.sheet.tempoUnset")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      {...slowerTempo}
+                      disabled={cfg.bpm === MIN_BPM}
+                      aria-label={t("reader.sheet.tempoLess")}
+                      className={`${stepButton} touch-manipulation select-none`}
+                    >
+                      −
+                    </button>
+                    <div className="min-w-[54px] text-center text-xl font-extrabold tabular-nums text-primary" data-testid="reader-tempo-value">
+                      {cfg.bpm ?? "—"}
+                    </div>
+                    <button
+                      type="button"
+                      {...fasterTempo}
+                      disabled={cfg.bpm === MAX_BPM}
+                      aria-label={t("reader.sheet.tempoMore")}
+                      className={`${stepButton} touch-manipulation select-none`}
+                    >
+                      +
+                    </button>
+                  </div>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        if (e.pointerType !== "mouse" || e.button === 0) tapBeat(e.timeStamp);
+                      }}
+                      onClick={(e) => {
+                        if (e.detail === 0) tapBeat(e.timeStamp);
+                      }}
+                      className="h-12 min-w-0 flex-1 touch-manipulation select-none rounded-2xl bg-muted text-sm font-extrabold text-primary hover:bg-muted-hover active:bg-muted-active"
+                    >
+                      {t("reader.sheet.tap")}
+                    </button>
+                    {cfg.bpm != null && (
+                      <button
+                        type="button"
+                        onClick={() => apply(withBpm(cfg, null))}
+                        className="h-12 shrink-0 rounded-2xl px-4 text-sm font-extrabold text-subtle hover:bg-muted"
+                      >
+                        {t("reader.sheet.tempoClear")}
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* С метрономом шторка выше маленького телефона и прокручивается —
+                «Готово» держится у нижнего края, за ним не надо листать. */}
+            <div className="sticky bottom-0 bg-surface pb-[max(24px,var(--safe-bottom))] pt-4 sm:pb-6">
+              <button
+                type="button"
+                onClick={closeSheet}
+                className="h-[52px] w-full rounded-full bg-accent text-[15px] font-extrabold text-on-accent"
+              >
+                {t("reader.sheet.done")}
+              </button>
+            </div>
           </div>
         </div>
       )}
