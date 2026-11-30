@@ -2,19 +2,37 @@ import { useCallback, useEffect, useReducer, useRef, useState, type MouseEvent a
 import { GripVertical, Maximize, Minimize, Pause, Play, SkipBack, SlidersHorizontal } from "lucide-react";
 import { t } from "../i18n";
 import { uiStorage, type FloatPos } from "../lib/storage";
-import { BEAT_LOOKS, MAX_BPM, MIN_BPM, pushTap, stepBpm, tapTempo, withBpm, type BeatLook } from "../lib/metronome";
+import {
+  BEAT_DOT_PX,
+  BEAT_LOOKS,
+  BEAT_SCALES,
+  MAX_BEAT_CORNER,
+  MAX_BPM,
+  MIN_BPM,
+  TOUCH_BEAT_CORNER,
+  pushTap,
+  stepBeatCorner,
+  stepBeatScale,
+  stepBpm,
+  tapTempo,
+  withBpm,
+  type BeatLook,
+} from "../lib/metronome";
 import { floatStyle, useFloatDrag } from "../lib/useFloatDrag";
 import { useHoldRepeat } from "../lib/useHoldRepeat";
+import { useWakeLock } from "../lib/useWakeLock";
 import {
   formatClock,
   formatCountdown,
   normalizePlayer,
   progressDelta,
+  retime,
   samePlayer,
   scrollSeconds,
   stepDuration,
   stepIntro,
   timeAt,
+  withByTempo,
   withIntro,
   type PlayerSettings,
 } from "../lib/player";
@@ -26,7 +44,8 @@ import ContentScaleButton from "./ContentScaleControl";
 // они прячутся сами. Плеер прокручивает текст так, чтобы он доехал до конца
 // к концу песни (арифметика — lib/player.ts). Метроном (просьба 30.11:
 // «гитарист вступает без барабанщика») мигает в темпе песни, пока плеер идёт:
-// рамкой по краям экрана или точкой — lib/metronome.ts, BeatPulse.
+// рамкой по краям экрана или точкой — lib/metronome.ts, BeatPulse. Экран при
+// этом не гаснет всё время, пока режим открыт (lib/useWakeLock.ts).
 //
 // Компонент ничего не знает про редактор: ему дают прокручиваемый контейнер,
 // и он двигает его scrollTop. Поэтому один и тот же режим работает и в
@@ -35,6 +54,12 @@ import ContentScaleButton from "./ContentScaleControl";
 const HIDE_MS = 3000;
 const NOTE_MS = 2600;
 const SAVE_DEBOUNCE_MS = 800;
+// Сколько висит показ после шага размера точки или скругления рамки.
+const DEMO_MS = 1500;
+// Рамка «Края экрана». На телефоне свечение уже: текст начинается в 14 px от
+// края, и широкая вспышка ложилась бы на первые буквы каждой строки.
+const EDGE_GLOW =
+  "pointer-events-none fixed inset-0 shadow-[inset_0_0_0_5px_rgb(var(--color-brand)),inset_0_0_18px_5px_rgb(var(--color-brand)/0.55)] sm:shadow-[inset_0_0_0_6px_rgb(var(--color-brand)),inset_0_0_44px_14px_rgb(var(--color-brand)/0.6)]";
 // Отсчёт, пока его не двигали: внизу по центру.
 const COUNTDOWN_HOME: FloatPos = { x: 0.5, y: 1 };
 // Точка метронома — в правом верхнем углу: текст песни прижат к левому краю.
@@ -102,36 +127,14 @@ export function ReaderEnterButton({ variant = "header", onClick }: { variant?: "
   );
 }
 
-// Экран не должен гаснуть, пока руки заняты инструментом.
-function useWakeLock(): void {
-  useEffect(() => {
-    type Sentinel = { release: () => Promise<void> };
-    const wakeLock = (navigator as Navigator & { wakeLock?: { request: (type: "screen") => Promise<Sentinel> } }).wakeLock;
-    if (!wakeLock) return;
-    let sentinel: Sentinel | null = null;
-    let gone = false;
-    const acquire = async () => {
-      try {
-        const next = await wakeLock.request("screen");
-        if (gone) void next.release().catch(() => {});
-        else sentinel = next;
-      } catch {
-        // экономия заряда, вкладка в фоне — живём без блокировки
-      }
-    };
-    void acquire();
-    // Браузер сам отпускает блокировку, когда вкладку сворачивают.
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void acquire();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      gone = true;
-      document.removeEventListener("visibilitychange", onVisible);
-      void sentinel?.release().catch(() => {});
-    };
-  }, []);
-}
+// Скругление рамки, пока человек его не выбирал: угадываем по устройству.
+const defaultBeatCorner = (): number => {
+  try {
+    return window.matchMedia("(pointer: coarse)").matches ? TOUCH_BEAT_CORNER : 0;
+  } catch {
+    return 0;
+  }
+};
 
 export default function ReaderMode({
   scrollRef,
@@ -157,6 +160,10 @@ export default function ReaderMode({
   const [note, setNote] = useState<string | null>(null);
   const [hint, setHint] = useState(false);
   const [look, setLook] = useState<BeatLook>(() => uiStorage.getReaderBeatLook());
+  const [beatScale, setBeatScale] = useState(() => uiStorage.getReaderBeatScale());
+  const [beatCorner, setBeatCorner] = useState(() => uiStorage.getReaderBeatCorner() ?? defaultBeatCorner());
+  // Шаг размера или скругления на секунду показывает результат поверх шторки.
+  const [demo, setDemo] = useState<"edge" | "dot" | null>(null);
   // Часы тикают в ref'ах, а не в state: иначе кадр прокрутки перерисовывал
   // бы панель 60 раз в секунду. repaint — раз в 200 мс.
   const [, repaint] = useReducer((n: number) => n + 1, 0);
@@ -174,11 +181,14 @@ export default function ReaderMode({
   const noteTimer = useRef<ReturnType<typeof setTimeout>>();
   const hintTimer = useRef<ReturnType<typeof setTimeout>>();
   const saveTimer = useRef<ReturnType<typeof setTimeout>>();
+  const demoTimer = useRef<ReturnType<typeof setTimeout>>();
   const saved = useRef(cfg);
   const topRef = useRef<HTMLDivElement>(null);
   const floatArea = useRef<HTMLDivElement>(null);
   const swallowClickUntil = useRef(0);
   const taps = useRef<number[]>([]);
+  // «Скорость по темпу»: настройка, с которой начали крутить темп (retime).
+  const tempoAnchor = useRef<PlayerSettings | null>(null);
   const onSaveRef = useRef(onSave);
   const onExitRef = useRef(onExit);
   onSaveRef.current = onSave;
@@ -235,7 +245,10 @@ export default function ReaderMode({
   }, []);
 
   // «Быстрее» жмут несколько раз подряд — сохраняем итог, а не каждый шаг.
+  // Любая правка, кроме самого темпа (setTempo), — новая точка отсчёта для
+  // «скорости по темпу».
   const apply = (next: PlayerSettings, now = false) => {
+    tempoAnchor.current = null;
     cfgRef.current = next;
     setCfg(next);
     clearTimeout(saveTimer.current);
@@ -247,14 +260,16 @@ export default function ReaderMode({
   const incomingIntro = settings?.intro;
   const incomingDuration = settings?.duration;
   const incomingBpm = settings?.bpm;
+  const incomingByTempo = settings?.by_tempo;
   useEffect(() => {
     if (incomingIntro === undefined || incomingDuration === undefined) return;
-    const next = normalizePlayer({ intro: incomingIntro, duration: incomingDuration, bpm: incomingBpm });
+    const next = normalizePlayer({ intro: incomingIntro, duration: incomingDuration, bpm: incomingBpm, by_tempo: incomingByTempo });
     if (samePlayer(next, saved.current)) return;
     saved.current = next;
+    tempoAnchor.current = null;
     cfgRef.current = next;
     setCfg(next);
-  }, [incomingIntro, incomingDuration, incomingBpm]);
+  }, [incomingIntro, incomingDuration, incomingBpm, incomingByTempo]);
 
   useEffect(() => {
     arm();
@@ -262,6 +277,7 @@ export default function ReaderMode({
       clearTimeout(hideTimer.current);
       clearTimeout(noteTimer.current);
       clearTimeout(hintTimer.current);
+      clearTimeout(demoTimer.current);
       flushSave();
       // Режим закрыли не кнопкой (ушли со страницы заметки) — настоящий
       // полный экран без него не нужен.
@@ -497,6 +513,8 @@ export default function ReaderMode({
   };
 
   const closeSheet = () => {
+    clearTimeout(demoTimer.current);
+    setDemo(null);
     setSheet(false);
     flushSave();
     arm();
@@ -573,19 +591,59 @@ export default function ReaderMode({
     setLook(next);
     uiStorage.setReaderBeatLook(next);
   };
-  const slowerTempo = useHoldRepeat(() => apply(stepBpm(cfgRef.current, -1)));
-  const fasterTempo = useHoldRepeat(() => apply(stepBpm(cfgRef.current, 1)));
+  const show = (what: "edge" | "dot") => {
+    setDemo(what);
+    clearTimeout(demoTimer.current);
+    demoTimer.current = setTimeout(() => setDemo(null), DEMO_MS);
+  };
+  const resizeDot = (direction: 1 | -1) => {
+    const next = stepBeatScale(beatScale, direction);
+    setBeatScale(next);
+    uiStorage.setReaderBeatScale(next);
+    show("dot");
+  };
+  const cornerRef = useRef(beatCorner);
+  cornerRef.current = beatCorner;
+  const roundCorner = (direction: 1 | -1) => {
+    const next = stepBeatCorner(cornerRef.current, direction);
+    cornerRef.current = next;
+    setBeatCorner(next);
+    uiStorage.setReaderBeatCorner(next);
+    show("edge");
+  };
+  const sharperCorner = useHoldRepeat(() => roundCorner(-1));
+  const rounderCorner = useHoldRepeat(() => roundCorner(1));
+
+  // Темп песни. При «скорости по темпу» вместе с ним меняются и времена —
+  // от настройки, с которой начали его крутить, а не от предыдущего шага.
+  const setTempo = (bpm: number | null) => {
+    const cur = cfgRef.current;
+    if (bpm === null || !cur.by_tempo || !cur.bpm) {
+      apply(withBpm(cur, bpm));
+      return;
+    }
+    const anchor = tempoAnchor.current ?? cur;
+    apply(retime(anchor, bpm));
+    tempoAnchor.current = anchor;
+  };
+  const stepTempo = (direction: 1 | -1) => setTempo(stepBpm(cfgRef.current, direction).bpm ?? null);
+  const slowerTempo = useHoldRepeat(() => stepTempo(-1));
+  const fasterTempo = useHoldRepeat(() => stepTempo(1));
   // Темп тапами: со второго тапа он уже есть, дальше уточняется. Момент
   // тапа — время самого события, а не его обработки: занятая страница
   // обрабатывает касание с опозданием, и темп выходил бы неровным.
   const tapBeat = (at: number) => {
     taps.current = pushTap(taps.current, at > 0 ? at : performance.now());
     const bpm = tapTempo(taps.current);
-    if (bpm !== null) apply(withBpm(cfgRef.current, bpm));
+    if (bpm !== null) setTempo(bpm);
   };
   // Метроном идёт, пока идёт плеер, — и во вступлении тоже: ради него всё и
   // затевалось. Каждый пуск начинает с удара.
   const beatOn = look !== "off" && !!cfg.bpm;
+  const dotPx = Math.round(BEAT_DOT_PX * beatScale);
+  // Точка без темпа не мигает, но пока подбирают её размер — показывается.
+  const dotOn = look === "dot" && (!!cfg.bpm || demo === "dot");
+  const byTempo = !!cfg.by_tempo;
 
   const el = scrollRef.current;
   const atTop = !el || el.scrollTop <= 2;
@@ -628,45 +686,56 @@ export default function ReaderMode({
         </div>
       )}
 
-      {/* На телефоне свечение уже: текст начинается в 14 px от края, и широкая
-          вспышка ложилась бы на первые буквы каждой строки. */}
       {beatOn && look === "edge" && (
         <BeatPulse
           bpm={cfg.bpm}
           active={running}
           testId="reader-beat-edge"
-          className="pointer-events-none fixed inset-0 z-[69] shadow-[inset_0_0_0_5px_rgb(var(--color-brand)),inset_0_0_18px_5px_rgb(var(--color-brand)/0.55)] sm:shadow-[inset_0_0_0_6px_rgb(var(--color-brand)),inset_0_0_44px_14px_rgb(var(--color-brand)/0.6)]"
+          className={`${EDGE_GLOW} z-[69]`}
+          style={{ borderRadius: beatCorner }}
+        />
+      )}
+      {/* Пока подбирают скругление, рамка горит ровно и поверх шторки: видно,
+          как она ложится в углы экрана. */}
+      {sheet && look === "edge" && (
+        <span
+          aria-hidden
+          data-testid="reader-beat-edge-demo"
+          className={`${EDGE_GLOW} z-[76] transition-opacity duration-200 ${demo === "edge" ? "opacity-100" : "opacity-0"}`}
+          style={{ borderRadius: beatCorner }}
         />
       )}
 
-      {(phase === "intro" || (beatOn && look === "dot")) && (
+      {(phase === "intro" || dotOn) && (
         // Поле, по которому ездят плавающие плашки — отсчёт вступления и
         // точка метронома: весь экран, а пока видны кнопки или подсказка —
         // без них, чтобы плашки их не закрывали. Место плашки — доля
         // свободного места поля, поэтому за край она не уходит.
         <div
           ref={floatArea}
-          className={`pointer-events-none fixed inset-x-3 z-[70] transition-[top,bottom] duration-200 ${
+          className={`pointer-events-none fixed inset-x-3 transition-[top,bottom] duration-200 ${demo === "dot" ? "z-[76]" : "z-[70]"} ${
             shown
               ? "bottom-[calc(206px+var(--safe-bottom))] top-[calc(84px+var(--safe-top))]"
               : `top-[calc(12px+var(--safe-top))] ${hint ? "bottom-[calc(92px+var(--safe-bottom))]" : "bottom-[calc(20px+var(--safe-bottom))]"}`
           }`}
         >
-          {beatOn && look === "dot" && (
+          {dotOn && (
             <div
               {...beatDrag.handlers}
               title={t("reader.beatDrag")}
               data-testid="reader-beat-dot"
-              style={floatStyle(beatDrag.pos ?? BEAT_HOME)}
-              className="pointer-events-auto absolute flex h-12 w-12 cursor-grab touch-none select-none items-center justify-center rounded-full bg-nav shadow-nav active:cursor-grabbing"
+              style={{ ...floatStyle(beatDrag.pos ?? BEAT_HOME), width: dotPx, height: dotPx }}
+              className="pointer-events-auto absolute flex cursor-grab touch-none select-none items-center justify-center rounded-full bg-nav shadow-nav active:cursor-grabbing"
             >
               {/* Потухшая точка видна и между ударами, и пока плеер стоит: её можно найти и переставить. */}
-              <span aria-hidden className="absolute h-7 w-7 rounded-full bg-white/15" />
+              <span aria-hidden className="absolute h-[58%] w-[58%] rounded-full bg-white/15" />
+              {/* Пока подбирают размер, точка мигает и на паузе — видно, какой она будет. */}
               <BeatPulse
                 bpm={cfg.bpm}
-                active={running}
+                active={running || demo === "dot"}
                 testId="reader-beat-light"
-                className="relative h-7 w-7 rounded-full bg-lime shadow-[0_0_14px_5px_rgb(var(--color-lime)/0.65)]"
+                className="relative h-[58%] w-[58%] rounded-full bg-lime"
+                style={{ boxShadow: `0 0 ${(dotPx * 0.29).toFixed(1)}px ${(dotPx * 0.1).toFixed(1)}px rgb(var(--color-lime) / 0.65)` }}
               />
             </div>
           )}
@@ -734,7 +803,7 @@ export default function ReaderMode({
           <span className="min-w-0 flex-1 truncate">
             {cfg.intro > 0 ? t("reader.introCaption", { time: formatClock(cfg.intro) }) : t("reader.noIntro")}
           </span>
-          {beatOn && (
+          {!!cfg.bpm && (look !== "off" || byTempo) && (
             <span className="shrink-0 tabular-nums" data-testid="reader-tempo">
               {t("reader.tempoCaption", { bpm: cfg.bpm ?? 0 })}
             </span>
@@ -842,6 +911,88 @@ export default function ReaderMode({
               {t(shared ? "reader.sheet.summaryShared" : "reader.sheet.summaryLocal", { time: formatClock(scrollSeconds(cfg)) })}
             </div>
 
+            {/* Темп — свойство песни, как и два времени выше: он общий, а
+                нужен и метроному, и «скорости по темпу». */}
+            <div className="mt-6 border-t pt-5">
+              <div className="flex items-center gap-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-base font-extrabold text-primary">
+                    {t("reader.sheet.tempo")}
+                    {/* Пока шторка открыта, темп видно сразу: точка мигает так же, как будет на экране. */}
+                    <span className="relative flex h-3 w-3" aria-hidden>
+                      <span className="absolute inset-0 rounded-full bg-muted-active" />
+                      <BeatPulse bpm={cfg.bpm} active testId="reader-beat-preview" className="relative h-3 w-3 rounded-full bg-brand" />
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[13px] font-semibold text-subtle">
+                    {t(cfg.bpm ? "reader.sheet.tempoHint" : "reader.sheet.tempoUnset")}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  {...slowerTempo}
+                  disabled={cfg.bpm === MIN_BPM}
+                  aria-label={t("reader.sheet.tempoLess")}
+                  className={`${stepButton} touch-manipulation select-none`}
+                >
+                  −
+                </button>
+                <div className="min-w-[54px] text-center text-xl font-extrabold tabular-nums text-primary" data-testid="reader-tempo-value">
+                  {cfg.bpm ?? "—"}
+                </div>
+                <button
+                  type="button"
+                  {...fasterTempo}
+                  disabled={cfg.bpm === MAX_BPM}
+                  aria-label={t("reader.sheet.tempoMore")}
+                  className={`${stepButton} touch-manipulation select-none`}
+                >
+                  +
+                </button>
+              </div>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    if (e.pointerType !== "mouse" || e.button === 0) tapBeat(e.timeStamp);
+                  }}
+                  onClick={(e) => {
+                    if (e.detail === 0) tapBeat(e.timeStamp);
+                  }}
+                  className="h-12 min-w-0 flex-1 touch-manipulation select-none rounded-2xl bg-muted text-sm font-extrabold text-primary hover:bg-muted-hover active:bg-muted-active"
+                >
+                  {t("reader.sheet.tap")}
+                </button>
+                {cfg.bpm != null && (
+                  <button
+                    type="button"
+                    onClick={() => setTempo(null)}
+                    className="h-12 shrink-0 rounded-2xl px-4 text-sm font-extrabold text-subtle hover:bg-muted"
+                  >
+                    {t("reader.sheet.tempoClear")}
+                  </button>
+                )}
+              </div>
+
+              <div className="mt-[18px] text-base font-extrabold text-primary">{t("reader.sheet.speed")}</div>
+              <div role="group" aria-label={t("reader.sheet.speed")} className="mt-2.5 grid grid-cols-2 gap-1 rounded-2xl bg-muted p-1">
+                {[false, true].map((option) => (
+                  <button
+                    key={String(option)}
+                    type="button"
+                    aria-pressed={byTempo === option}
+                    onClick={() => apply(withByTempo(cfg, option))}
+                    className={`h-10 rounded-xl text-sm font-extrabold ${byTempo === option ? "bg-surface text-primary shadow-card" : "text-subtle"}`}
+                  >
+                    {t(option ? "reader.sheet.speed.tempo" : "reader.sheet.speed.time")}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 text-[13px] font-semibold leading-snug text-subtle" data-testid="reader-speed-hint">
+                {t(!byTempo ? "reader.sheet.speedTimeHint" : cfg.bpm ? "reader.sheet.speedTempoHint" : "reader.sheet.speedTempoUnset")}
+              </div>
+            </div>
+
             <div className="mt-6 border-t pt-5">
               <div className="text-base font-extrabold text-primary">{t("reader.sheet.beat")}</div>
               <div className="mt-0.5 text-[13px] font-semibold text-subtle">{t("reader.sheet.beatHint")}</div>
@@ -859,74 +1010,72 @@ export default function ReaderMode({
                 ))}
               </div>
 
-              {look !== "off" && (
-                <>
-                  <div className="mt-[18px] flex items-center gap-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 text-base font-extrabold text-primary">
-                        {t("reader.sheet.tempo")}
-                        {/* Пока шторка открыта, темп видно сразу: точка мигает так же, как будет на экране. */}
-                        <span className="relative flex h-3 w-3" aria-hidden>
-                          <span className="absolute inset-0 rounded-full bg-muted-active" />
-                          <BeatPulse bpm={cfg.bpm} active testId="reader-beat-preview" className="relative h-3 w-3 rounded-full bg-brand" />
-                        </span>
-                      </div>
-                      <div className="mt-0.5 text-[13px] font-semibold text-subtle">
-                        {t(cfg.bpm ? "reader.sheet.tempoHint" : "reader.sheet.tempoUnset")}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      {...slowerTempo}
-                      disabled={cfg.bpm === MIN_BPM}
-                      aria-label={t("reader.sheet.tempoLess")}
-                      className={`${stepButton} touch-manipulation select-none`}
-                    >
-                      −
-                    </button>
-                    <div className="min-w-[54px] text-center text-xl font-extrabold tabular-nums text-primary" data-testid="reader-tempo-value">
-                      {cfg.bpm ?? "—"}
-                    </div>
-                    <button
-                      type="button"
-                      {...fasterTempo}
-                      disabled={cfg.bpm === MAX_BPM}
-                      aria-label={t("reader.sheet.tempoMore")}
-                      className={`${stepButton} touch-manipulation select-none`}
-                    >
-                      +
-                    </button>
+              {look === "edge" && (
+                <div className="mt-[18px] flex items-center gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-base font-extrabold text-primary">{t("reader.sheet.corner")}</div>
+                    <div className="mt-0.5 text-[13px] font-semibold text-subtle">{t("reader.sheet.cornerHint")}</div>
                   </div>
-                  <div className="mt-3 flex gap-2">
-                    <button
-                      type="button"
-                      onPointerDown={(e) => {
-                        if (e.pointerType !== "mouse" || e.button === 0) tapBeat(e.timeStamp);
-                      }}
-                      onClick={(e) => {
-                        if (e.detail === 0) tapBeat(e.timeStamp);
-                      }}
-                      className="h-12 min-w-0 flex-1 touch-manipulation select-none rounded-2xl bg-muted text-sm font-extrabold text-primary hover:bg-muted-hover active:bg-muted-active"
-                    >
-                      {t("reader.sheet.tap")}
-                    </button>
-                    {cfg.bpm != null && (
-                      <button
-                        type="button"
-                        onClick={() => apply(withBpm(cfg, null))}
-                        className="h-12 shrink-0 rounded-2xl px-4 text-sm font-extrabold text-subtle hover:bg-muted"
-                      >
-                        {t("reader.sheet.tempoClear")}
-                      </button>
-                    )}
+                  <button
+                    type="button"
+                    {...sharperCorner}
+                    disabled={beatCorner <= 0}
+                    aria-label={t("reader.sheet.cornerLess")}
+                    className={`${stepButton} touch-manipulation select-none`}
+                  >
+                    −
+                  </button>
+                  <div className="min-w-[54px] text-center text-xl font-extrabold tabular-nums text-primary" data-testid="reader-corner-value">
+                    {beatCorner}
                   </div>
-                </>
+                  <button
+                    type="button"
+                    {...rounderCorner}
+                    disabled={beatCorner >= MAX_BEAT_CORNER}
+                    aria-label={t("reader.sheet.cornerMore")}
+                    className={`${stepButton} touch-manipulation select-none`}
+                  >
+                    +
+                  </button>
+                </div>
+              )}
+
+              {look === "dot" && (
+                <div className="mt-[18px] flex items-center gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-base font-extrabold text-primary">{t("reader.sheet.dotSize")}</div>
+                    <div className="mt-0.5 text-[13px] font-semibold text-subtle">{t("reader.sheet.dotSizeHint")}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => resizeDot(-1)}
+                    disabled={beatScale <= BEAT_SCALES[0]}
+                    aria-label={t("reader.sheet.dotSmaller")}
+                    className={stepButton}
+                  >
+                    −
+                  </button>
+                  <div className="min-w-[54px] text-center text-xl font-extrabold tabular-nums text-primary" data-testid="reader-dot-size-value">
+                    {Math.round(beatScale * 100)}%
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => resizeDot(1)}
+                    disabled={beatScale >= BEAT_SCALES[BEAT_SCALES.length - 1]}
+                    aria-label={t("reader.sheet.dotLarger")}
+                    className={stepButton}
+                  >
+                    +
+                  </button>
+                </div>
               )}
             </div>
 
-            {/* С метрономом шторка выше маленького телефона и прокручивается —
-                «Готово» держится у нижнего края, за ним не надо листать. */}
-            <div className="sticky bottom-0 bg-surface pb-[max(24px,var(--safe-bottom))] pt-4 sm:pb-6">
+            {/* С темпом и метрономом шторка выше телефона и прокручивается —
+                «Готово» держится у нижнего края, за ним не надо листать.
+                Подложка — во всю ширину шторки: с краем посреди неё Chrome на
+                экранах с дробной плотностью рисовал по краю волосяную линию. */}
+            <div className="sticky bottom-0 -mx-5 bg-surface px-5 pb-[max(24px,var(--safe-bottom))] pt-4 sm:pb-6">
               <button
                 type="button"
                 onClick={closeSheet}

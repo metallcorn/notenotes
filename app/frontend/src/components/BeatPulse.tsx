@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type CSSProperties } from "react";
 import { beatAt } from "../lib/metronome";
 
 // Вспышка метронома: элемент, который загорается на каждую долю и гаснет
@@ -13,12 +13,15 @@ export default function BeatPulse({
   bpm,
   active,
   className,
+  style,
   testId,
 }: {
   bpm: number | null | undefined;
   /** Идёт ли отсчёт. Каждый пуск начинает с удара. */
   active: boolean;
   className: string;
+  /** Размеры и свечение, если они считаются на ходу. Яркость сюда не входит. */
+  style?: CSSProperties;
   testId?: string;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
@@ -50,5 +53,5 @@ export default function BeatPulse({
   }, [bpm, active]);
 
   // will-change: вспышка — отдельный слой, страница под ней не перерисовывается.
-  return <span ref={ref} aria-hidden data-testid={testId} className={`${className} will-change-[opacity]`} style={{ opacity: 0 }} />;
+  return <span ref={ref} aria-hidden data-testid={testId} className={`${className} will-change-[opacity]`} style={{ ...style, opacity: 0 }} />;
 }

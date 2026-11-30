@@ -16,6 +16,11 @@ export interface PlayerSettings {
   duration: number;
   /** Темп песни для метронома (lib/metronome.ts), уд/мин. Нет — не задан. */
   bpm?: number | null;
+  /**
+   * Скорость по темпу: песня считается в долях, и смена темпа растягивает
+   * или сжимает оба времени (retime). Нет — времена от темпа не зависят.
+   */
+  by_tempo?: boolean;
 }
 
 export const DEFAULT_PLAYER: PlayerSettings = { intro: 15, duration: 210 };
@@ -37,11 +42,16 @@ export function normalizePlayer(raw: Partial<PlayerSettings> | null | undefined)
   // Незаданный темп — это отсутствие поля, а не null: так настройка без
   // метронома остаётся той же парой чисел, что и раньше.
   const bpm = normalizeBpm(raw?.bpm);
-  return bpm === null ? { intro, duration } : { intro, duration, bpm };
+  return {
+    intro,
+    duration,
+    ...(bpm === null ? null : { bpm }),
+    ...(raw?.by_tempo === true ? { by_tempo: true } : null),
+  };
 }
 
 export const samePlayer = (a: PlayerSettings, b: PlayerSettings): boolean =>
-  a.intro === b.intro && a.duration === b.duration && (a.bpm ?? null) === (b.bpm ?? null);
+  a.intro === b.intro && a.duration === b.duration && (a.bpm ?? null) === (b.bpm ?? null) && !a.by_tempo === !b.by_tempo;
 
 // Шаг по сетке в 5 секунд: вступление, пойманное тапом («0:03»), следующим
 // нажатием встаёт на ровное число, а не становится 0:08.
@@ -66,6 +76,30 @@ export function stepDuration(s: PlayerSettings, direction: 1 | -1): PlayerSettin
 export function withIntro(s: PlayerSettings, elapsed: number): PlayerSettings {
   const intro = clamp(Math.round(elapsed), 0, Math.min(MAX_INTRO, s.duration - MIN_SCROLL));
   return { ...s, intro };
+}
+
+/** Скорость по темпу или по времени; выключенное — отсутствие поля. */
+export function withByTempo(s: PlayerSettings, on: boolean): PlayerSettings {
+  const { by_tempo: _old, ...rest } = s;
+  return on ? { ...rest, by_tempo: true } : rest;
+}
+
+/**
+ * Скорость по темпу: в песне столько-то долей, поэтому с новым темпом и
+ * вступление, и вся песня длятся во столько же раз дольше или короче.
+ *
+ * Считать надо от опорной настройки (anchor) — той, с которой человек начал
+ * крутить темп, — а не от предыдущего шага: времена — целые секунды, и
+ * мелкий шаг теряется в округлении (вступление 15 с при шаге 120→119 так
+ * и осталось бы 15, сколько ни шагай).
+ */
+export function retime(anchor: PlayerSettings, bpm: number): PlayerSettings {
+  const from = normalizeBpm(anchor.bpm);
+  const to = normalizeBpm(bpm);
+  if (to === null) return anchor;
+  if (from === null) return { ...anchor, bpm: to };
+  const k = from / to;
+  return normalizePlayer({ ...anchor, intro: anchor.intro * k, duration: anchor.duration * k, bpm: to });
 }
 
 /** Сколько секунд едет сам текст. */

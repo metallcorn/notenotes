@@ -1,6 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { normalizePlayer, samePlayer, stepDuration, stepIntro, withIntro } from "./player";
-import { DEFAULT_BPM, MAX_BPM, MIN_BPM, beatAt, beatPeriodMs, normalizeBpm, pushTap, stepBpm, tapTempo, withBpm } from "./metronome";
+import {
+  BEAT_SCALES,
+  DEFAULT_BPM,
+  MAX_BEAT_CORNER,
+  MAX_BPM,
+  MIN_BPM,
+  beatAt,
+  beatPeriodMs,
+  normalizeBeatCorner,
+  normalizeBeatScale,
+  normalizeBpm,
+  pushTap,
+  stepBeatCorner,
+  stepBeatScale,
+  stepBpm,
+  tapTempo,
+  withBpm,
+} from "./metronome";
 
 describe("доля по времени", () => {
   it("первый удар — в момент пуска, дальше — каждые 60/темп секунд", () => {
@@ -119,5 +136,46 @@ describe("темп в настройке плеера", () => {
     expect(stepIntro(s, 1).bpm).toBe(96);
     expect(stepDuration(s, -1).bpm).toBe(96);
     expect(withIntro(s, 7).bpm).toBe(96);
+  });
+});
+
+describe("вид метронома на устройстве", () => {
+  it("размер точки шагает по ступеням и упирается в края", () => {
+    expect(stepBeatScale(1, 1)).toBe(1.25);
+    expect(stepBeatScale(1, -1)).toBe(0.75);
+    expect(stepBeatScale(0.75, -1)).toBe(0.75);
+    const largest = BEAT_SCALES[BEAT_SCALES.length - 1];
+    expect(stepBeatScale(largest, 1)).toBe(largest);
+    let scale = BEAT_SCALES[0];
+    for (let i = 0; i < 20; i++) scale = stepBeatScale(scale, 1);
+    expect(scale).toBe(largest);
+  });
+
+  it("мусор вместо размера — обычная точка", () => {
+    expect(normalizeBeatScale(2)).toBe(2);
+    expect(normalizeBeatScale(1.1)).toBe(1);
+    expect(normalizeBeatScale("большая")).toBe(1);
+    expect(normalizeBeatScale(null)).toBe(1);
+    expect(stepBeatScale(7, 1)).toBe(1.25);
+  });
+
+  it("скругление шагает по 4 px от прямых углов до предела", () => {
+    expect(stepBeatCorner(0, 1)).toBe(4);
+    expect(stepBeatCorner(0, -1)).toBe(0);
+    expect(stepBeatCorner(32, 1)).toBe(36);
+    expect(stepBeatCorner(32, -1)).toBe(28);
+    // Не на сетке — встаёт на ближайшую ступень в свою сторону.
+    expect(stepBeatCorner(30, 1)).toBe(32);
+    expect(stepBeatCorner(30, -1)).toBe(28);
+    expect(stepBeatCorner(MAX_BEAT_CORNER, 1)).toBe(MAX_BEAT_CORNER);
+  });
+
+  it("сохранённое скругление: число в границах или «не выбирали»", () => {
+    expect(normalizeBeatCorner(24)).toBe(24);
+    expect(normalizeBeatCorner(0)).toBe(0);
+    expect(normalizeBeatCorner(-8)).toBe(0);
+    expect(normalizeBeatCorner(999)).toBe(MAX_BEAT_CORNER);
+    expect(normalizeBeatCorner(null)).toBeNull();
+    expect(normalizeBeatCorner("круглые")).toBeNull();
   });
 });

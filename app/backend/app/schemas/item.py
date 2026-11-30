@@ -15,11 +15,16 @@ class PlayerSettings(BaseModel):
 
     bpm — темп песни для метронома (вспышка на экране в такт), ударов в
     минуту; не задан — метронома у песни нет. Показывать ли вспышку, каждое
-    устройство решает само — это в заметке не хранится."""
+    устройство решает само — это в заметке не хранится.
+
+    by_tempo — «скорость по темпу»: песня считается в долях, и клиент при
+    смене темпа сам растягивает или сжимает intro и duration во столько же
+    раз. Бэкенд их не пересчитывает — только хранит выбор."""
 
     intro: int = Field(ge=0, le=600)
     duration: int = Field(ge=10, le=3600)
     bpm: int | None = Field(default=None, ge=30, le=300)
+    by_tempo: bool = False
 
     @model_validator(mode="after")
     def _room_to_scroll(self) -> "PlayerSettings":

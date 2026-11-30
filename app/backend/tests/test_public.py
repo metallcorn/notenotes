@@ -165,14 +165,22 @@ async def test_public_view_carries_player_settings_and_nothing_else(auth_client,
     r = await client.get(f"/api/public/{token}")
     assert r.status_code == 200
     body = r.json()
-    assert body["player"] == {"intro": 15, "duration": 220, "bpm": None}
+    assert body["player"] == {"intro": 15, "duration": 220, "bpm": None, "by_tempo": False}
     # Схема остаётся узкой: из properties наружу — только настройка плеера.
     assert set(body) == {"title", "content", "updated_at", "player"}
 
     # Темп для метронома — часть той же настройки: гость видит и его.
     await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "bpm": 96}})
     r = await client.get(f"/api/public/{token}")
-    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96}
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": False}
+    assert set(r.json()) == {"title", "content", "updated_at", "player"}
+
+    # И «скорость по темпу»: у гостя текст должен ехать так же, как у автора.
+    await auth_client.patch(
+        f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": True}}
+    )
+    r = await client.get(f"/api/public/{token}")
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": True}
     assert set(r.json()) == {"title", "content", "updated_at", "player"}
 
 

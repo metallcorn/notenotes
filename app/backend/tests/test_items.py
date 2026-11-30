@@ -467,13 +467,13 @@ async def test_player_settings_roundtrip_and_reset(auth_client):
 
     r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220}})
     assert r.status_code == 200
-    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None}
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None, "by_tempo": False}
 
     # Настройка — не правка текста: версий не добавляет, остальное не трогает.
     r = await auth_client.get(f"/api/items/{item_id}/versions")
     assert r.json() == []
     r = await auth_client.patch(f"/api/items/{item_id}", json={"pinned": True})
-    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None}
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None, "by_tempo": False}
 
     r = await auth_client.patch(f"/api/items/{item_id}", json={"player": None})
     assert r.status_code == 200 and r.json()["player"] is None
@@ -492,9 +492,9 @@ async def test_player_tempo_roundtrip_and_removal(auth_client, db_session):
 
     r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "bpm": 96}})
     assert r.status_code == 200
-    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96}
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": False}
     r = await auth_client.get(f"/api/items/{item_id}")
-    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96}
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": False}
     # Темп — тоже настройка, а не правка текста.
     r = await auth_client.get(f"/api/items/{item_id}/versions")
     assert r.json() == []
@@ -503,7 +503,7 @@ async def test_player_tempo_roundtrip_and_removal(auth_client, db_session):
         await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "bpm": 96}})
         r = await auth_client.patch(f"/api/items/{item_id}", json={"player": without})
         assert r.status_code == 200
-        assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None}
+        assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None, "by_tempo": False}
         # В базе незаданного темпа нет вовсе — та же пара чисел, что до метронома.
         item = await db_session.get(Item, uuid.UUID(item_id), populate_existing=True)
         assert item.properties["player"] == {"intro": 15, "duration": 220}
@@ -520,6 +520,49 @@ async def test_player_tempo_validation(auth_client):
     for ok in (30, 300):
         r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 0, "duration": 200, "bpm": ok}})
         assert r.status_code == 200 and r.json()["player"]["bpm"] == ok, ok
+
+
+async def test_player_by_tempo_roundtrip(auth_client, db_session):
+    """«Скорость по темпу» — выбор для песни: хранится рядом с темпом, времена
+    бэкенд сам не пересчитывает. Выключенный в базу не пишется вовсе."""
+    import uuid
+
+    from app.models import Item
+
+    space_id = await _make_space(auth_client)
+    r = await auth_client.post("/api/items", json={"space_id": space_id, "title": "Песня", "content": "куплет"})
+    item_id = r.json()["id"]
+
+    on = {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": True}
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": on})
+    assert r.status_code == 200 and r.json()["player"] == on
+    r = await auth_client.get(f"/api/items/{item_id}")
+    assert r.json()["player"] == on
+    item = await db_session.get(Item, uuid.UUID(item_id), populate_existing=True)
+    assert item.properties["player"] == on
+    # Это тоже настройка, а не правка текста.
+    r = await auth_client.get(f"/api/items/{item_id}/versions")
+    assert r.json() == []
+
+    # Темп сменили — времена остались теми, что прислал клиент.
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {**on, "bpm": 48}})
+    assert r.json()["player"] == {**on, "bpm": 48}
+
+    # Без темпа выбор хранится, но ни на что не влияет — это не ошибка.
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "by_tempo": True}})
+    assert r.status_code == 200
+    assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": None, "by_tempo": True}
+
+    for off in ({"intro": 15, "duration": 220, "bpm": 96}, {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": False}):
+        await auth_client.patch(f"/api/items/{item_id}", json={"player": on})
+        r = await auth_client.patch(f"/api/items/{item_id}", json={"player": off})
+        assert r.status_code == 200
+        assert r.json()["player"] == {"intro": 15, "duration": 220, "bpm": 96, "by_tempo": False}
+        item = await db_session.get(Item, uuid.UUID(item_id), populate_existing=True)
+        assert item.properties["player"] == {"intro": 15, "duration": 220, "bpm": 96}
+
+    r = await auth_client.patch(f"/api/items/{item_id}", json={"player": {"intro": 15, "duration": 220, "by_tempo": "иногда"}})
+    assert r.status_code == 422
 
 
 async def test_broken_tempo_in_properties_reads_as_unset(auth_client, db_session):

@@ -19,6 +19,36 @@ export const DEFAULT_BPM = 120;
 export type BeatLook = "off" | "edge" | "dot";
 export const BEAT_LOOKS: readonly BeatLook[] = ["off", "edge", "dot"];
 
+// Размер точки — выбор устройства: на пюпитре в двух метрах от глаз она
+// нужна крупнее, чем на телефоне в руке. Ступени — доля обычного размера.
+export const BEAT_SCALES: readonly number[] = [0.75, 1, 1.25, 1.5, 2, 2.5, 3];
+export const BEAT_DOT_PX = 48;
+
+export const normalizeBeatScale = (raw: unknown): number => BEAT_SCALES.find((step) => step === raw) ?? 1;
+
+export function stepBeatScale(scale: number, direction: 1 | -1): number {
+  const at = BEAT_SCALES.indexOf(normalizeBeatScale(scale));
+  return BEAT_SCALES[clamp(at + direction, 0, BEAT_SCALES.length - 1)];
+}
+
+// Скругление рамки «Края экрана», px. Какие углы у экрана, страница узнать
+// не может (браузер этого не сообщает) — человек подбирает сам, чтобы
+// свечение шло вдоль углов, а не пряталось за ними.
+export const MAX_BEAT_CORNER = 72;
+export const BEAT_CORNER_STEP = 4;
+// У телефонов и планшетов углы скруглены почти всегда, у мониторов — нет.
+export const TOUCH_BEAT_CORNER = 32;
+
+/** Годное скругление или null — «не выбирали». */
+export function normalizeBeatCorner(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) ? clamp(Math.round(raw), 0, MAX_BEAT_CORNER) : null;
+}
+
+export function stepBeatCorner(corner: number, direction: 1 | -1): number {
+  const next = direction > 0 ? Math.floor(corner / BEAT_CORNER_STEP) + 1 : Math.ceil(corner / BEAT_CORNER_STEP) - 1;
+  return clamp(next * BEAT_CORNER_STEP, 0, MAX_BEAT_CORNER);
+}
+
 // Вспышка гаснет за долю периода, но не быстрее и не медленнее этого:
 // на 30 уд/мин она не должна тлеть секунду, на 300 — успевать погаснуть.
 const FLASH_SHARE = 0.45;

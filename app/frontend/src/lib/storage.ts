@@ -2,7 +2,7 @@
 // данных на бэкенде, живёт только в браузере. localStorage, а не react-query
 // cache: должно переживать перезагрузку страницы.
 
-import { BEAT_LOOKS, type BeatLook } from "./metronome";
+import { BEAT_LOOKS, normalizeBeatCorner, normalizeBeatScale, type BeatLook } from "./metronome";
 
 const PREFIX = "notenotes:";
 
@@ -108,6 +108,12 @@ export const uiStorage = {
   // Куда перетащили точку метронома. Пусто — правый верхний угол.
   getReaderBeatPos: (): FloatPos | null => readFloatPos("readerBeatPos"),
   setReaderBeatPos: (v: FloatPos): void => write("readerBeatPos", v),
+  // Размер точки (доля обычного) и скругление рамки «Края экрана» под углы
+  // экрана, px. Тоже дело устройства; пустое скругление — «не выбирали».
+  getReaderBeatScale: (): number => normalizeBeatScale(read<unknown>("readerBeatScale", 1)),
+  setReaderBeatScale: (v: number): void => write("readerBeatScale", v),
+  getReaderBeatCorner: (): number | null => normalizeBeatCorner(read<unknown>("readerBeatCorner", null)),
+  setReaderBeatCorner: (v: number): void => write("readerBeatCorner", v),
 
   // Тот же переключатель ширины, что у заметок, но отдельная настройка —
   // ширина чата с ассистентом не обязана совпадать с шириной заметок.

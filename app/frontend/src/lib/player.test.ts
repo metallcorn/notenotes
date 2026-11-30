@@ -7,12 +7,15 @@ import {
   formatCountdown,
   normalizePlayer,
   progressDelta,
+  retime,
   samePlayer,
   scrollSeconds,
   stepDuration,
   stepIntro,
   timeAt,
+  withByTempo,
   withIntro,
+  type PlayerSettings,
 } from "./player";
 
 describe("настройка плеера", () => {
@@ -100,6 +103,73 @@ describe("время и положение текста", () => {
     const p = 0.5;
     expect(timeAt(p, s)).toBe(115);
     expect(timeAt(p, stepDuration(s, -1))).toBe(112.5);
+  });
+});
+
+describe("скорость по темпу", () => {
+  const song = { intro: 15, duration: 210, bpm: 120, by_tempo: true };
+
+  it("выбор хранится только включённым: выключенный — та же настройка, что раньше", () => {
+    expect(normalizePlayer({ intro: 15, duration: 210, by_tempo: true })).toEqual({ intro: 15, duration: 210, by_tempo: true });
+    expect(normalizePlayer({ intro: 15, duration: 210, by_tempo: false })).toEqual({ intro: 15, duration: 210 });
+    expect("by_tempo" in normalizePlayer({ intro: 15, duration: 210, by_tempo: false })).toBe(false);
+    // @ts-expect-error — чужие руки: не true, значит выключено
+    expect("by_tempo" in normalizePlayer({ intro: 15, duration: 210, by_tempo: "да" })).toBe(false);
+    expect(withByTempo({ intro: 15, duration: 210, bpm: 96 }, true)).toEqual({ intro: 15, duration: 210, bpm: 96, by_tempo: true });
+    expect(withByTempo(song, false)).toEqual({ intro: 15, duration: 210, bpm: 120 });
+  });
+
+  it("переключение — это изменение настройки: её надо сохранить", () => {
+    const off = { intro: 15, duration: 210, bpm: 120 };
+    expect(samePlayer(off, song)).toBe(false);
+    expect(samePlayer(off, { ...off, by_tempo: false })).toBe(true);
+    expect(samePlayer(song, { ...song })).toBe(true);
+  });
+
+  it("темп вдвое медленнее — вступление и песня вдвое дольше, и наоборот", () => {
+    expect(retime(song, 60)).toEqual({ intro: 30, duration: 420, bpm: 60, by_tempo: true });
+    expect(retime(song, 240)).toEqual({ intro: 8, duration: 105, bpm: 240, by_tempo: true });
+    expect(retime(song, 120)).toEqual(song);
+  });
+
+  it("доли песни сохраняются: темп × время остаётся тем же с точностью до секунды", () => {
+    for (let bpm = 60; bpm <= 200; bpm++) {
+      const next = retime(song, bpm);
+      expect(Math.abs((next.duration * bpm) / 60 - 420)).toBeLessThanOrEqual(bpm / 120 + 1e-9);
+      expect(next.duration - next.intro).toBeGreaterThanOrEqual(10);
+    }
+  });
+
+  it("считаем от опорной настройки, а не шаг от шага: мелкий шаг иначе теряется в округлении", () => {
+    let fromAnchor: PlayerSettings = song;
+    let stepByStep: PlayerSettings = song;
+    for (let bpm = 119; bpm >= 84; bpm--) {
+      fromAnchor = retime(song, bpm);
+      stepByStep = retime(stepByStep, bpm);
+    }
+    expect(fromAnchor).toEqual({ intro: 21, duration: 300, bpm: 84, by_tempo: true });
+    // Шаг от шага вступление не выросло бы вовсе: 15 с × 120/119 — всё те же 15.
+    expect(stepByStep).toEqual({ intro: 15, duration: 299, bpm: 84, by_tempo: true });
+    // И обратный путь возвращает песню ровно к прежней.
+    for (let bpm = 85; bpm <= 120; bpm++) fromAnchor = retime(song, bpm);
+    expect(fromAnchor).toEqual(song);
+  });
+
+  it("границы держатся: песня не длиннее часа, тексту остаётся 10 секунд", () => {
+    const long = { intro: 500, duration: 3000, bpm: 120, by_tempo: true };
+    expect(retime(long, 30)).toEqual({ intro: 600, duration: 3600, bpm: 30, by_tempo: true });
+    const short = { intro: 20, duration: 30, bpm: 60, by_tempo: true };
+    expect(retime(short, 300)).toEqual({ intro: 0, duration: 10, bpm: 300, by_tempo: true });
+  });
+
+  it("темпа ещё не было — он просто появляется, времена на месте", () => {
+    expect(retime({ intro: 15, duration: 210, by_tempo: true }, 96)).toEqual({ intro: 15, duration: 210, bpm: 96, by_tempo: true });
+  });
+
+  it("шаги вступления и длины выбор не теряют", () => {
+    expect(stepIntro(song, 1).by_tempo).toBe(true);
+    expect(stepDuration(song, -1).by_tempo).toBe(true);
+    expect(withIntro(song, 7).by_tempo).toBe(true);
   });
 });
 
