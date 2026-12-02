@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import realtime
-from app import daily_digest, reminder_actions, routines, telegram_markdown
+from app import daily_digest, reminder_actions, routines, telegram_followup, telegram_markdown
 from app.asr.factory import asr_available, get_asr_client
 from app.core.config import get_settings
 from app.db import async_session
@@ -313,7 +314,13 @@ def _log_api_error(resp: httpx.Response, method: str, chat_id: int) -> None:
 
 
 async def send_message(
-    chat_id: int, text: str, reply_markup: dict | None = None, *, silent: bool = False, markdown: bool = False
+    chat_id: int,
+    text: str,
+    reply_markup: dict | None = None,
+    *,
+    silent: bool = False,
+    markdown: bool = False,
+    reply_to: int | None = None,
 ) -> int | None:
     """Отправить сообщение. Возвращает его message_id (или None, если не
     ушло) — рутинам (app/routines.py) он нужен, чтобы на повторном пинге
@@ -326,11 +333,17 @@ async def send_message(
     markdown — text это Markdown ответа ассистента: уходит HTML-разметкой
     Telegram (app/telegram_markdown.py). Если Telegram разметку не принял,
     то же сообщение уходит простым текстом без выделений — потерять ответ
-    хуже, чем потерять жирный шрифт."""
+    хуже, чем потерять жирный шрифт.
+
+    reply_to — message_id, ответом на который уходит сообщение: итог
+    распознавания (app/telegram_followup.py) приходит позже и должен быть
+    привязан к своему файлу. Исходное сообщение удалили — уйдёт без привязки."""
     settings = get_settings()
     if not settings.telegram_bot_token:
         return None
     payload: dict = {"chat_id": chat_id, "text": text}
+    if reply_to is not None:
+        payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     if markdown:
         payload["text"] = telegram_markdown.markdown_to_telegram_html(text)
         payload["parse_mode"] = "HTML"
@@ -585,21 +598,39 @@ async def _handle_start(chat_id: int, text: str) -> None:
     await send_message(chat_id, "Готово! Теперь всё, что вы присылаете сюда, будет сохраняться в Notenotes как заметки.")
 
 
-async def _handle_photo(db: AsyncSession, message: dict, space_id: uuid.UUID, author_id: uuid.UUID) -> None:
+@dataclass
+class _SavedFile:
+    """Что стало с присланным файлом — из этого складывается ответ в чат."""
+
+    item: Item
+    # Upload, по которому ещё идёт распознавание: его итог бот дошлёт
+    # отдельным сообщением (app/telegram_followup.py).
+    recognizing: uuid.UUID | None = None
+    # Файл не сохранился (в заметке — только запись об этом): что сказать
+    # в чат вместо «Сохранено».
+    problem: str | None = None
+
+
+async def _unsaved_file(db: AsyncSession, space_id: uuid.UUID, author_id: uuid.UUID, reason: str) -> _SavedFile:
+    item = await create_item_row(db, space_id=space_id, author_id=author_id, material_type="note", content=reason)
+    return _SavedFile(item=item, problem=reason)
+
+
+async def _handle_photo(
+    db: AsyncSession, message: dict, space_id: uuid.UUID, author_id: uuid.UUID
+) -> _SavedFile | None:
     photos = message.get("photo") or []
     if not photos:
-        return
+        return None
     largest = max(photos, key=lambda p: p.get("file_size", 0))
     result = await _download_file(largest["file_id"])
     if result is None:
-        await create_item_row(
+        return await _unsaved_file(
             db,
-            space_id=space_id,
-            author_id=author_id,
-            material_type="note",
-            content="🖼 Фото больше 20 МБ — Telegram Bot API не отдаёт такие файлы, сохранить не удалось.",
+            space_id,
+            author_id,
+            "🖼 Фото больше 20 МБ — Telegram Bot API не отдаёт такие файлы, сохранить не удалось.",
         )
-        return
     content_bytes, file_path = result
     filename = file_path.rsplit("/", 1)[-1]
     upload = await _save_upload(db, space_id, author_id, content_bytes, filename, "image/jpeg")
@@ -615,36 +646,33 @@ async def _handle_photo(db: AsyncSession, message: dict, space_id: uuid.UUID, au
     body = f"{caption}\n\n" if caption else ""
     content = f"{body}![](/api/uploads/{upload.id})\n\n{placeholder}\n"
     title = _derive_title(caption, fallback="Фото")
-    await create_item_row(db, space_id=space_id, author_id=author_id, material_type="note", title=title, content=content)
+    item = await create_item_row(
+        db, space_id=space_id, author_id=author_id, material_type="note", title=title, content=content
+    )
     enqueue_vision(upload.id)
+    return _SavedFile(item=item, recognizing=upload.id)
 
 
-async def _handle_video(db: AsyncSession, message: dict, space_id: uuid.UUID, author_id: uuid.UUID) -> None:
+async def _handle_video(db: AsyncSession, message: dict, space_id: uuid.UUID, author_id: uuid.UUID) -> _SavedFile:
     video = message["video"]
     file_size = video.get("file_size", 0)
     if file_size and file_size > _MAX_DOWNLOAD_BYTES:
         mb = file_size / (1024 * 1024)
-        await create_item_row(
+        return await _unsaved_file(
             db,
-            space_id=space_id,
-            author_id=author_id,
-            material_type="note",
-            content=(
-                f"🎥 Видео ({mb:.0f} МБ) — Telegram Bot API не отдаёт файлы больше 20 МБ, сохранить не удалось. "
-                "Само сообщение осталось у вас в чате с ботом в Telegram."
-            ),
+            space_id,
+            author_id,
+            f"🎥 Видео ({mb:.0f} МБ) — Telegram Bot API не отдаёт файлы больше 20 МБ, сохранить не удалось. "
+            "Само сообщение осталось у вас в чате с ботом в Telegram.",
         )
-        return
     result = await _download_file(video["file_id"])
     if result is None:
-        await create_item_row(
+        return await _unsaved_file(
             db,
-            space_id=space_id,
-            author_id=author_id,
-            material_type="note",
-            content="🎥 Видео больше 20 МБ — Telegram Bot API не отдаёт такие файлы, сохранить не удалось.",
+            space_id,
+            author_id,
+            "🎥 Видео больше 20 МБ — Telegram Bot API не отдаёт такие файлы, сохранить не удалось.",
         )
-        return
     content_bytes, file_path = result
     filename = file_path.rsplit("/", 1)[-1]
     mime_type = video.get("mime_type", "video/mp4")
@@ -660,34 +688,30 @@ async def _handle_video(db: AsyncSession, message: dict, space_id: uuid.UUID, au
         f'style="max-width: 100%; max-height: 70vh;"></video>\n\n{placeholder}\n'
     )
     title = _derive_title(caption, fallback="Видео")
-    await create_item_row(db, space_id=space_id, author_id=author_id, material_type="note", title=title, content=content)
+    item = await create_item_row(
+        db, space_id=space_id, author_id=author_id, material_type="note", title=title, content=content
+    )
     enqueue_transcription(upload.id)
+    return _SavedFile(item=item, recognizing=upload.id)
 
 
-async def _handle_document(db: AsyncSession, message: dict, space_id: uuid.UUID, author_id: uuid.UUID) -> None:
+async def _handle_document(db: AsyncSession, message: dict, space_id: uuid.UUID, author_id: uuid.UUID) -> _SavedFile:
     document = message["document"]
     filename = document.get("file_name", "файл")
     file_size = document.get("file_size", 0)
     if file_size and file_size > _MAX_DOWNLOAD_BYTES:
         mb = file_size / (1024 * 1024)
-        await create_item_row(
+        return await _unsaved_file(
             db,
-            space_id=space_id,
-            author_id=author_id,
-            material_type="note",
-            content=f"📎 Файл «{filename}» ({mb:.0f} МБ) — больше 20 МБ, Telegram Bot API не отдаёт такие файлы.",
+            space_id,
+            author_id,
+            f"📎 Файл «{filename}» ({mb:.0f} МБ) — больше 20 МБ, Telegram Bot API не отдаёт такие файлы.",
         )
-        return
     result = await _download_file(document["file_id"])
     if result is None:
-        await create_item_row(
-            db,
-            space_id=space_id,
-            author_id=author_id,
-            material_type="note",
-            content=f"📎 Файл «{filename}» — больше 20 МБ, сохранить не удалось.",
+        return await _unsaved_file(
+            db, space_id, author_id, f"📎 Файл «{filename}» — больше 20 МБ, сохранить не удалось."
         )
-        return
     content_bytes, _file_path = result
     mime_type = document.get("mime_type", "application/octet-stream")
     upload = await _save_upload(db, space_id, author_id, content_bytes, filename, mime_type)
@@ -741,6 +765,7 @@ async def _handle_document(db: AsyncSession, message: dict, space_id: uuid.UUID,
         upload.transcription_status = "pending"
         await db.commit()
         enqueue_pdf_ocr(upload.id)
+    return _SavedFile(item=item, recognizing=upload.id if pdf_ocr_queued else None)
 
 
 def _buffer_media_group_message(message: dict, group_id: str, chat_id: int) -> None:
@@ -781,8 +806,11 @@ async def _flush_media_group(group_id: str) -> None:
         link = (await db.execute(select(TelegramLink).where(TelegramLink.chat_id == chat_id))).scalar_one_or_none()
         if link is None:
             return
+        recognizing: list[tuple[uuid.UUID, int | None]] = []
         try:
-            saved = await _handle_forward_batch(db, messages, link.space_id, link.user_id, sender_name)
+            saved = await _handle_forward_batch(
+                db, messages, link.space_id, link.user_id, sender_name, recognizing=recognizing
+            )
         except Exception:
             # Тот же принцип, что в _process — падение здесь раньше было
             # полностью тихим (альбом просто исчезал), теперь хотя бы ответ
@@ -790,7 +818,9 @@ async def _flush_media_group(group_id: str) -> None:
             logger.exception("Не удалось обработать альбом из Telegram (chat_id=%s)", chat_id)
             await send_message(chat_id, "⚠️ Не получилось сохранить альбом. Попробуйте отправить ещё раз.")
             return
-        reply = await _saved_reply(db, saved) if saved is not None else None
+        reply = None
+        if saved is not None:
+            reply = await _saved_reply(db, saved, _await_recognition(chat_id, saved, recognizing))
 
     if reply is not None:
         await send_message(chat_id, *reply)
@@ -830,8 +860,11 @@ async def _flush_forward_batch(key: str) -> None:
         link = (await db.execute(select(TelegramLink).where(TelegramLink.chat_id == chat_id))).scalar_one_or_none()
         if link is None:
             return
+        recognizing: list[tuple[uuid.UUID, int | None]] = []
         try:
-            saved = await _handle_forward_batch(db, messages, link.space_id, link.user_id, sender_name)
+            saved = await _handle_forward_batch(
+                db, messages, link.space_id, link.user_id, sender_name, recognizing=recognizing
+            )
         except Exception:
             # Тот же принцип, что в _flush_media_group/_process — самый
             # вероятный путь для пересланного документа (реальная жалоба):
@@ -840,7 +873,9 @@ async def _flush_forward_batch(key: str) -> None:
             logger.exception("Не удалось обработать пересланные сообщения из Telegram (chat_id=%s)", chat_id)
             await send_message(chat_id, "⚠️ Не получилось сохранить пересланное сообщение. Попробуйте отправить ещё раз.")
             return
-        reply = await _saved_reply(db, saved) if saved is not None else None
+        reply = None
+        if saved is not None:
+            reply = await _saved_reply(db, saved, _await_recognition(chat_id, saved, recognizing))
 
     if reply is not None:
         await send_message(chat_id, *reply)
@@ -852,6 +887,8 @@ async def _handle_forward_batch(
     space_id: uuid.UUID,
     author_id: uuid.UUID,
     sender_name: str | None,
+    *,
+    recognizing: list[tuple[uuid.UUID, int | None]] | None = None,
 ) -> Item | None:
     """Несколько сообщений одним постом (альбом, media_group_id) ИЛИ
     несколько сообщений, пересланных вручную одним действием (без
@@ -864,7 +901,11 @@ async def _handle_forward_batch(
     Побочные эффекты (enqueue_vision/enqueue_transcription/enqueue_pdf_ocr)
     откладываются до после итоговой заметки: пока идёт сборка, upload-записи
     только flush'нуты, не закоммичены — воркер, дёрнутый раньше времени, не
-    найдёт их в БД."""
+    найдёт их в БД.
+
+    recognizing — список, куда дописываются файлы, ушедшие на распознавание
+    (upload и message_id сообщения с ним): по нему вызывающий решает, ждать
+    ли досылки итога (_await_recognition)."""
     folder_id: uuid.UUID | None = None
     folder_created = False
     if sender_name:
@@ -894,7 +935,7 @@ async def _handle_forward_batch(
                 title = _derive_title(caption)
             body = f"{caption}\n\n" if caption else ""
             parts.append(f"{body}![](/api/uploads/{upload.id})\n\n{image_placeholder_text(upload.id)}")
-            deferred.append((enqueue_vision, upload.id))
+            deferred.append((enqueue_vision, upload.id, m.get("message_id")))
         elif "video" in m:
             video = m["video"]
             file_size = video.get("file_size", 0)
@@ -917,7 +958,7 @@ async def _handle_forward_batch(
                 f'{body}<video src="/api/uploads/{upload.id}" controls preload="metadata" '
                 f'style="max-width: 100%; max-height: 70vh;"></video>\n\n{video_placeholder_text(upload.id)}'
             )
-            deferred.append((enqueue_transcription, upload.id))
+            deferred.append((enqueue_transcription, upload.id, m.get("message_id")))
         elif "voice" in m or "audio" in m:
             voice = m.get("voice") or m.get("audio")
             result = await _download_file(voice["file_id"])
@@ -966,7 +1007,7 @@ async def _handle_forward_batch(
                 if auto and (text_layer or len(content_bytes) <= AUTO_OCR_MAX_PDF_BYTES):
                     parts.append(f"{body}{serialize_document_attachment(attachment_url, filename, processing=True)}")
                     upload.transcription_status = "pending"
-                    deferred.append((enqueue_pdf_ocr, upload.id))
+                    deferred.append((enqueue_pdf_ocr, upload.id, m.get("message_id")))
                 elif text_layer:
                     remember_extracted_text(upload, text_layer)
                     parts.append(f"{body}{serialize_document_attachment(attachment_url, filename)}")
@@ -1018,20 +1059,40 @@ async def _handle_forward_batch(
     )
     if folder_created:
         await realtime.notify_space(space_id, "folders")
-    for fn, upload_id in deferred:
+    for fn, upload_id, message_id in deferred:
         fn(upload_id)
+        if recognizing is not None:
+            recognizing.append((upload_id, message_id))
     return item
 
 
-async def _saved_reply(db: AsyncSession, item: Item) -> tuple[str, dict]:
+_RECOGNIZING_NOTE = "⏳ Распознаю — пришлю, что получилось."
+
+
+def _await_recognition(chat_id: int, item: Item, recognizing: list[tuple[uuid.UUID, int | None]]) -> str:
+    """Попросить досылку итога распознавания (app/telegram_followup.py) и
+    вернуть приписку об этом к ответу «Сохранено». Звать сразу после
+    сохранения, до любого await: воркер распознавания уже мог взять файл.
+
+    Только когда файл один. На альбом из десяти фото десять досылок
+    завалили бы чат — там итог по-прежнему только в заметке."""
+    if len(recognizing) != 1:
+        return ""
+    upload_id, message_id = recognizing[0]
+    telegram_followup.expect(upload_id, chat_id, item.id, message_id)
+    return _RECOGNIZING_NOTE
+
+
+async def _saved_reply(db: AsyncSession, item: Item, note: str = "") -> tuple[str, dict]:
     """Ответ бота после сохранения: что и куда легло, с кнопкой открыть.
     Голое «Сохранено ✅» оставляло человека искать заметку по всей базе
-    (реальная жалоба: пересланное «вроде сохранилось», а где — неясно)."""
+    (реальная жалоба: пересланное «вроде сохранилось», а где — неясно).
+    note — приписка последней строкой (см. _await_recognition)."""
     space = await db.get(Space, item.space_id)
     folder = await db.get(Folder, item.folder_id) if item.folder_id else None
     where = " › ".join(n for n in ((space.name if space else ""), (folder.name if folder else "")) if n)
     title = (item.title or "").strip() or "Без названия"
-    text = f"Сохранено ✅ «{title}»" + (f"\n{where}" if where else "")
+    text = f"Сохранено ✅ «{title}»" + (f"\n{where}" if where else "") + (f"\n{note}" if note else "")
     base_url = get_settings().public_base_url.rstrip("/")
     return text, {"inline_keyboard": [[open_button("Открыть", f"{base_url}/?item={item.id}")]]}
 
@@ -1471,11 +1532,11 @@ async def _process(update: dict) -> None:
             # заметка с честной причиной + ответ в чат.
             try:
                 if "photo" in message:
-                    await _handle_photo(db, message, link.space_id, link.user_id)
+                    saved = await _handle_photo(db, message, link.space_id, link.user_id)
                 elif "video" in message:
-                    await _handle_video(db, message, link.space_id, link.user_id)
+                    saved = await _handle_video(db, message, link.space_id, link.user_id)
                 else:
-                    await _handle_document(db, message, link.space_id, link.user_id)
+                    saved = await _handle_document(db, message, link.space_id, link.user_id)
             except Exception:
                 logger.exception("Не удалось обработать файл из Telegram (chat_id=%s)", chat_id)
                 # Отдельные try — секция скачивания/сохранения могла упасть
@@ -1497,6 +1558,21 @@ async def _process(update: dict) -> None:
                 except Exception:
                     logger.exception("Не удалось отправить сообщение об ошибке в Telegram (chat_id=%s)", chat_id)
                 return
+            if saved is None:
+                return
+            if saved.problem:
+                # Заметка об этом создана, но «Сохранено ✅» про файл,
+                # который не сохранился, — неправда.
+                await send_message(chat_id, saved.problem)
+                return
+            # Жалоба 02.12: на присланный напрямую файл бот отвечал голым
+            # «Сохранено ✅» — ни названия, ни места, ни слова о том, что
+            # распозналось. Теперь тот же ответ, что у пересланного, а итог
+            # распознавания досылается следом.
+            recognizing = [(saved.recognizing, message.get("message_id"))] if saved.recognizing else []
+            note = _await_recognition(chat_id, saved.item, recognizing)
+            await send_message(chat_id, *(await _saved_reply(db, saved.item, note)))
+            return
         elif "voice" in message or "audio" in message:
             transcript = await _transcribe_voice_only(message)
             if transcript.strip():
@@ -1527,8 +1603,6 @@ async def _process(update: dict) -> None:
             return
         else:
             return
-
-    await send_message(chat_id, "Сохранено ✅")
 
 
 async def run_worker() -> None:
