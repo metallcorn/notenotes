@@ -8,14 +8,14 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app import realtime
+from app import realtime, telegram_followup
 from app.core.config import get_settings
 from app.db import async_session
 from app.llm.base import Message
 from app.llm.factory import get_llm_client
-from app.models import Item, ItemTag, Tag, User
+from app.models import Item, ItemTag, Tag, Upload, User
 from app.user_timezone import assume_default_timezone, resolve_timezone
-from app.attachment_text import readable_content
+from app.attachment_text import readable_content, referenced_upload_ids
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +37,77 @@ _MAX_EVENTS = 5
 _MAX_ADDRESSES = 5
 
 
-def enqueue_autotag(item_id: uuid.UUID) -> None:
-    _queue.put_nowait(item_id)
+# Что стоит в очереди и в каком режиме (True — прогон после распознавания
+# вложения, см. enqueue_for_upload). Одна заметка — одно место в очереди:
+# альбом из десяти фото не должен дать десять запросов к LLM подряд.
+_pending: dict[uuid.UUID, bool] = {}
+_running: uuid.UUID | None = None
+
+
+def enqueue_autotag(item_id: uuid.UUID, *, after_recognition: bool = False) -> None:
+    queued = _pending.get(item_id)
+    if queued is None:
+        _pending[item_id] = after_recognition
+        _queue.put_nowait(item_id)
+    elif queued and not after_recognition:
+        # Обычный прогон шире (теги ставит всегда) — он и остаётся.
+        _pending[item_id] = False
+
+
+def is_busy(item_id: uuid.UUID) -> bool:
+    """Заметка ждёт разбора или разбирается прямо сейчас."""
+    return item_id in _pending or item_id == _running
+
+
+async def _files_in_progress(db, content: str, *, skip: uuid.UUID | None = None) -> bool:
+    ids = referenced_upload_ids(content) - {skip}
+    if not ids:
+        return False
+    row = await db.execute(
+        select(Upload.id)
+        .where(Upload.id.in_(ids), Upload.transcription_status.in_(("pending", "processing")))
+        .limit(1)
+    )
+    return row.first() is not None
+
+
+async def enqueue_for_upload(upload_id: uuid.UUID, *, from_tickets: bool = False) -> None:
+    """Распознавание файла закончилось — перечитать заметки, в которые он
+    вложен.
+
+    Жалоба владельца (02.12): снимок экрана с назначенной встречей лёг в
+    базу картинкой с текстом, а встреча в «Активность» не попала. Причина
+    в порядке: заметку разбирали один раз, при создании, когда текста
+    файла ещё не было, — а после распознавания к ней никто не возвращался.
+
+    Зовётся воркерами после каждого файла (app/recognition_done.py) и не
+    бросает исключений. Билеты сюда не попадают: у них свой разбор и своё
+    напоминание (tickets.py), а пока он идёт, заметку не трогаем — её
+    вот-вот превратят в билет.
+    """
+    try:
+        from app import tickets  # отложенно: tickets → vision → recognition_done → этот модуль
+
+        if not from_tickets and tickets.is_extracting(upload_id):
+            return
+        async with async_session() as db:
+            items = (
+                await db.execute(
+                    select(Item).where(
+                        Item.content.like(f"%{upload_id}%"),
+                        Item.material_type == "note",
+                        Item.deleted_at.is_(None),
+                    )
+                )
+            ).scalars().all()
+            for item in items:
+                # В заметке ещё распознаются другие файлы — разберёт тот,
+                # кто закончит последним, один раз и по полному тексту.
+                if await _files_in_progress(db, item.content or "", skip=upload_id):
+                    continue
+                enqueue_autotag(item.id, after_recognition=True)
+    except Exception:
+        logger.exception("Не удалось поставить на разбор заметки с файлом %s", upload_id)
 
 
 def _build_prompt(existing_tag_names: list[str], today: str, written: str | None = None) -> str:
@@ -220,10 +289,15 @@ async def _classify(
     return names, events, addresses
 
 
-async def _process(item_id: uuid.UUID) -> None:
+async def _process(item_id: uuid.UUID, *, after_recognition: bool = False, wait_for_files: bool = False) -> None:
     async with async_session() as db:
         item = await db.get(Item, item_id)
         if item is None or item.material_type != "note" or item.deleted_at is not None:
+            return
+        # Вложение ещё распознаётся: без его текста разбирать нечего (у
+        # фото из Telegram в заметке одна ссылка на файл). Вернёмся, когда
+        # распознавание закончится, — enqueue_for_upload.
+        if wait_for_files and await _files_in_progress(db, item.content or ""):
             return
         # Журнал объявлений (app/announcements.py) сам ведёт detected_events
         # из своих записей; автотеггер перезаписал бы их целиком.
@@ -249,6 +323,13 @@ async def _process(item_id: uuid.UUID) -> None:
             )
         except Exception:
             logger.exception("Ошибка автотегирования для заметки %s", item_id)
+            return
+
+        # Запрос к LLM шёл секунды. За это время заметку могли удалить или
+        # превратить в билет (tickets.py пишет в те же properties) — запись
+        # по старой копии затёрла бы его поля.
+        await db.refresh(item)
+        if item.material_type != "note" or item.deleted_at is not None:
             return
 
         changed = False
@@ -292,6 +373,11 @@ async def _process(item_id: uuid.UUID) -> None:
                 .all()
             )
             already_lower = {n.lower() for n in already_tagged}
+            # После распознавания вложения — то же правило, что при правке
+            # текста (routers/items.py): теги предлагаем один раз, заметке
+            # без тегов. События и адреса выше обновляются всегда.
+            if after_recognition and already_lower:
+                names = []
 
             for name in names:
                 if name.lower() in already_lower:
@@ -320,11 +406,20 @@ async def suggest_tags_now(item_id: uuid.UUID) -> None:
 
 
 async def run_worker() -> None:
+    global _running
     while True:
         item_id = await _queue.get()
+        after_recognition = _pending.pop(item_id, False)
+        _running = item_id
         try:
-            await _process(item_id)
+            await _process(item_id, after_recognition=after_recognition, wait_for_files=not after_recognition)
         except Exception:
             logger.exception("Необработанная ошибка при автотегировании %s", item_id)
+        finally:
+            _running = None
+        try:
+            # Бот мог придержать досылку в Telegram, чтобы назвать в ней
+            # найденные события.
+            await telegram_followup.report_item(item_id)
         finally:
             _queue.task_done()

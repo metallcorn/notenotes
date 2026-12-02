@@ -15,7 +15,7 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import collab, realtime, telegram_followup
+from app import collab, realtime, recognition_done, telegram_followup
 from app.core.config import get_settings
 from app.db import async_session
 from app.llm.base import Message
@@ -99,10 +99,21 @@ async def looks_like_ticket(transcript: str) -> bool:
     return bool(_YES_RE.match((response.message.content or "").strip()))
 
 
+# Файлы, чей разбор билета ещё не закончен. Пока файл здесь, заметку с ним
+# не разбирает автотеггер (autotag.enqueue_for_upload): она вот-вот станет
+# билетом.
+_extracting: set[uuid.UUID] = set()
+
+
 def enqueue_ticket_extraction(upload_id: uuid.UUID) -> None:
     # Итог в Telegram скажет этот воркер, а не тот, что передал файл сюда.
     telegram_followup.hold_for_ticket(upload_id)
+    _extracting.add(upload_id)
     _queue.put_nowait(upload_id)
+
+
+def is_extracting(upload_id: uuid.UUID) -> bool:
+    return upload_id in _extracting
 
 
 def _upload_path(upload_id: uuid.UUID) -> Path:
@@ -526,8 +537,9 @@ async def run_worker() -> None:
             await _process(upload_id)
         except Exception:
             logger.exception("Необработанная ошибка при извлечении данных билета %s", upload_id)
-            await telegram_followup.report(upload_id, from_tickets=True, crashed=True)
+            await recognition_done.finished(upload_id, from_tickets=True, crashed=True)
         else:
-            await telegram_followup.report(upload_id, from_tickets=True)
+            await recognition_done.finished(upload_id, from_tickets=True)
         finally:
+            _extracting.discard(upload_id)
             _queue.task_done()

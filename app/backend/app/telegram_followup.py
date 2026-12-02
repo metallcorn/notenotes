@@ -14,6 +14,12 @@
 исходное. Воркеру неоткуда знать, из Telegram ли файл: для загрузок через
 веб и почту записи нет, и report ничего не делает.
 
+Если в распознанном тексте есть дата — встреча, приём, срок, — её находит
+автотеггер (app/autotag.py) и кладёт в «Активность». Он работает следом за
+распознаванием, поэтому досылка ждёт его несколько секунд и называет
+найденное событие в том же сообщении (report_item). Не дождалась — уходит
+без события: текст важнее.
+
 Список ждущих живёт в памяти процесса. Перезапуск посреди распознавания
 его обнуляет: файл дораспознается (resume_pending у воркеров), досылки
 не будет. Держать ради этого отметку в базе незачем — окно в секунды.
@@ -21,15 +27,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.core.config import get_settings
 from app.db import async_session
-from app.models import Item, Upload
+from app.models import Item, Upload, User
+from app.user_timezone import resolve_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +50,8 @@ class _Waiting:
     # Файл ушёл в tickets.py за разбором билета: итог скажет он, а не
     # воркер, который его туда передал.
     ticket_pending: bool = False
+    # Текст прочитан, ждём автотеггер: найдёт ли он в тексте события.
+    events_pending: bool = False
 
 
 _waiting: dict[uuid.UUID, _Waiting] = {}
@@ -53,6 +63,13 @@ _MAX_WAITING = 200
 # лежит в заметке, до неё одна кнопка.
 _SNIPPET_CHARS = 350
 _SNIPPET_LINES = 8
+_EVENT_LINES = 3
+
+# Сколько досылка ждёт автотеггер. Обычно он справляется за 2–4 секунды;
+# если LLM не отвечает (у запроса свой таймаут — три минуты), человек не
+# должен всё это время смотреть на «⏳ Распознаю».
+_EVENTS_WAIT_SECONDS = 25.0
+_timers: set[asyncio.Task] = set()
 
 # Разделитель под шапкой таблицы и горизонтальная черта между страницами.
 _RULE_RE = re.compile(r"^\|?[\s:|]*-[\s:|-]*\|?$")
@@ -126,7 +143,37 @@ def _ticket_text(item: Item) -> str:
     return "\n".join(lines)
 
 
-def compose(upload: Upload, item: Item, *, crashed: bool = False) -> str:
+def _events_text(item: Item, tz_name: str | None) -> str:
+    """События, которые автотеггер нашёл в заметке, — по часам человека.
+    Полночь по месту значит «дата без времени» (tools/agenda.py)."""
+    tz = resolve_timezone(tz_name)
+    lines: list[str] = []
+    for event in (item.properties or {}).get("detected_events") or []:
+        title = str(event.get("title") or "").strip()
+        try:
+            at = datetime.fromisoformat(str(event.get("at")))
+        except ValueError:
+            continue
+        if not title:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        local = at.astimezone(tz)
+        all_day = (local.hour, local.minute, local.second) == (0, 0, 0)
+        lines.append(f"{local.strftime('%d.%m.%Y' if all_day else '%d.%m.%Y, %H:%M')} — {title}")
+    if not lines:
+        return ""
+    more = len(lines) - _EVENT_LINES
+    shown = lines[:_EVENT_LINES] + ([f"…и ещё {more}"] if more > 0 else [])
+    head = "📅 Нашёл событие — оно в «Активности»:" if len(lines) == 1 else "📅 Нашёл события — они в «Активности»:"
+    return "\n".join([head, *shown])
+
+
+def _has_text(upload: Upload, item: Item) -> bool:
+    return item.material_type == "note" and upload.transcription_status != "failed" and bool(snippet(upload.transcript or ""))
+
+
+def compose(upload: Upload, item: Item, *, crashed: bool = False, tz_name: str | None = None) -> str:
     """Текст досылки по тому, чем распознавание закончилось."""
     props = item.properties or {}
     if item.material_type == "ticket" and props.get("upload_id") == str(upload.id):
@@ -136,7 +183,10 @@ def compose(upload: Upload, item: Item, *, crashed: bool = False) -> str:
     # Не только «done»: картинка, принятая за билет, из которой билет не
     # вышел, остаётся со статусом «пусто», хотя текст с неё прочитан.
     recognized = snippet(upload.transcript or "")
-    return f"🔍 Распознал:\n{recognized}" if recognized else _EMPTY_TEXT
+    if not recognized:
+        return _EMPTY_TEXT
+    events = _events_text(item, tz_name) if item.material_type == "note" else ""
+    return f"🔍 Распознал:\n{recognized}" + (f"\n\n{events}" if events else "")
 
 
 async def report(upload_id: uuid.UUID, *, from_tickets: bool = False, crashed: bool = False) -> None:
@@ -148,7 +198,29 @@ async def report(upload_id: uuid.UUID, *, from_tickets: bool = False, crashed: b
         return
     if waiting.ticket_pending and not from_tickets and not crashed:
         return
+    await _deliver(upload_id, waiting, crashed=crashed)
+
+
+async def report_item(item_id: uuid.UUID) -> None:
+    """Автотеггер закончил заметку: досылки, которые ждали его, уходят."""
+    for upload_id, waiting in list(_waiting.items()):
+        if waiting.item_id == item_id and waiting.events_pending:
+            await _deliver(upload_id, waiting)
+
+
+async def _give_up_on_events(upload_id: uuid.UUID) -> None:
+    await asyncio.sleep(_EVENTS_WAIT_SECONDS)
+    waiting = _waiting.get(upload_id)
+    if waiting is not None and waiting.events_pending:
+        await _deliver(upload_id, waiting, wait_for_events=False)
+
+
+async def _deliver(
+    upload_id: uuid.UUID, waiting: _Waiting, *, crashed: bool = False, wait_for_events: bool = True
+) -> None:
     try:
+        from app import autotag  # отложенно: autotag импортирует этот модуль
+
         async with async_session() as db:
             upload = await db.get(Upload, upload_id)
             item = await db.get(Item, waiting.item_id)
@@ -158,9 +230,20 @@ async def report(upload_id: uuid.UUID, *, from_tickets: bool = False, crashed: b
             if not crashed and upload.transcription_status in ("pending", "processing"):
                 # Ещё в работе — отчитается тот, кто доделает.
                 return
-            text = compose(upload, item, crashed=crashed)
+            if wait_for_events and not crashed and _has_text(upload, item) and autotag.is_busy(item.id):
+                if not waiting.events_pending:
+                    waiting.events_pending = True
+                    timer = asyncio.create_task(_give_up_on_events(upload_id))
+                    _timers.add(timer)
+                    timer.add_done_callback(_timers.discard)
+                return
+            author = await db.get(User, item.author_id)
+            text = compose(upload, item, crashed=crashed, tz_name=author.timezone if author else None)
             item_id = item.id
-        _waiting.pop(upload_id, None)
+        # Снята другим путём, пока читали базу (таймер и автотеггер
+        # одновременно), — второе сообщение не нужно.
+        if _waiting.pop(upload_id, None) is None:
+            return
 
         # Отложенный импорт: telegram_bot сам импортирует воркеры
         # распознавания, а те — этот модуль.

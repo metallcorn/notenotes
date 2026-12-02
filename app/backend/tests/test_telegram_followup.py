@@ -11,7 +11,8 @@ import uuid
 
 import pytest
 
-from app import pdf_processing, telegram_bot, telegram_followup, tickets, transcription, vision
+from app import autotag, note_recording, pdf_processing, recognition_done, telegram_bot, telegram_followup
+from app import tickets, transcription, vision
 from app.models import Item, TelegramLink, Upload
 from app.processing_status import STATUS_EMPTY
 from app.telegram_followup import snippet
@@ -42,8 +43,10 @@ def _session_factory(session):
 @pytest.fixture(autouse=True)
 def _clean_waiting():
     telegram_followup._waiting.clear()
+    _autotag_idle()
     yield
     telegram_followup._waiting.clear()
+    _autotag_idle()
 
 
 @pytest.fixture
@@ -58,6 +61,7 @@ def sent(monkeypatch, db_session):
     monkeypatch.setattr(telegram_bot, "send_message", fake_send)
     monkeypatch.setattr(telegram_bot, "async_session", _session_factory(db_session))
     monkeypatch.setattr(telegram_followup, "async_session", _session_factory(db_session))
+    monkeypatch.setattr(autotag, "async_session", _session_factory(db_session))
     return messages
 
 
@@ -66,6 +70,30 @@ def _drain(queue: asyncio.Queue) -> None:
     while not queue.empty():
         queue.get_nowait()
         queue.task_done()
+
+
+def _autotag_idle() -> None:
+    """Автотеггер в тестах не крутится: заметка, созданная через бота,
+    так и висела бы «на разборе», и досылка ждала бы её вечно."""
+    _drain(autotag._queue)
+    autotag._pending.clear()
+    autotag._running = None
+
+
+async def _run_autotag(monkeypatch, events: list[dict]) -> None:
+    """Разобрать очередь автотеггера настоящим воркером, LLM подменён."""
+
+    async def fake_classify(title, content, existing, tz_name=None, written_at=None):
+        return [], events, []
+
+    monkeypatch.setattr(autotag, "_classify", fake_classify)
+    worker = asyncio.create_task(autotag.run_worker())
+    try:
+        await asyncio.wait_for(autotag._queue.join(), timeout=5)
+    finally:
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
 
 
 async def _space(auth_client, name="Telegram") -> uuid.UUID:
@@ -256,10 +284,11 @@ def test_список_ждущих_не_растёт_без_предела():
 
 @pytest.mark.parametrize(
     ("module", "extra"),
-    [(vision, {}), (pdf_processing, {}), (transcription, {}), (tickets, {"from_tickets": True})],
+    [(vision, {}), (pdf_processing, {}), (transcription, {}), (note_recording, {}), (tickets, {"from_tickets": True})],
 )
 async def test_каждый_воркер_распознавания_отчитывается(module, extra, monkeypatch):
-    """Новый воркер распознавания без отчёта — это снова молчащий бот."""
+    """Новый воркер распознавания без отчёта — это снова молчащий бот и
+    заметка, в которой не нашли ни дат, ни тегов."""
     good, bad = uuid.uuid4(), uuid.uuid4()
     reports: list[tuple] = []
 
@@ -268,10 +297,17 @@ async def test_каждый_воркер_распознавания_отчиты
             raise RuntimeError("boom")
 
     async def fake_report(upload_id, **kwargs):
-        reports.append((upload_id, kwargs))
+        reports.append((upload_id, {k: v for k, v in kwargs.items() if v}))
 
+    async def fake_enqueue(upload_id, **kwargs):
+        # Порядок важен: досылка смотрит, стоит ли заметка на разборе.
+        assert not reports or reports[-1][0] != upload_id
+        retagged.append(upload_id)
+
+    retagged: list[uuid.UUID] = []
     monkeypatch.setattr(module, "_process", fake_process)
     monkeypatch.setattr(telegram_followup, "report", fake_report)
+    monkeypatch.setattr(autotag, "enqueue_for_upload", fake_enqueue)
     monkeypatch.setattr(telegram_followup, "hold_for_ticket", lambda upload_id: None)
     _drain(module._queue)
     worker = asyncio.create_task(module.run_worker())
@@ -284,6 +320,47 @@ async def test_каждый_воркер_распознавания_отчиты
         with contextlib.suppress(asyncio.CancelledError):
             await worker
     assert reports == [(good, extra), (bad, {**extra, "crashed": True})]
+    assert retagged == [good, bad]
+
+
+# --- события из распознанного текста ---
+
+
+async def test_досылка_ждёт_автотеггер_но_не_дольше_положенного(auth_client, db_session, test_user, sent, monkeypatch):
+    space_id = await _space(auth_client)
+    upload, item = await _file_in_note(db_session, space_id, test_user, status="done", transcript=MEETING)
+    telegram_followup.expect(upload.id, 9, item.id, reply_to=5)
+    monkeypatch.setattr(telegram_followup, "_EVENTS_WAIT_SECONDS", 0.01)
+
+    await recognition_done.finished(upload.id)
+    assert sent == [] and telegram_followup._waiting[upload.id].events_pending
+
+    # Автотеггер так и не ответил (LLM лежит) — текст уходит без события.
+    await asyncio.sleep(0.1)
+    (message,) = sent
+    assert message["text"].startswith("🔍 Распознал:") and "📅" not in message["text"]
+
+    # Опоздавший автотеггер второго сообщения не шлёт.
+    await _run_autotag(monkeypatch, [{"title": "Spotkanie", "at": "2026-12-04T08:30:00+00:00"}])
+    assert len(sent) == 1
+
+
+async def test_событие_без_времени_и_несколько_событий(auth_client, db_session, test_user, sent):
+    space_id = await _space(auth_client)
+    upload, item = await _file_in_note(db_session, space_id, test_user, status="done", transcript=MEETING)
+    # Дата без времени хранится как полночь по месту: 03.12, 23:00 UTC.
+    item.properties = {"detected_events": [{"title": "Termin płatności", "at": "2026-12-03T23:00:00+00:00"}]}
+    await db_session.commit()
+    assert telegram_followup.compose(upload, item, tz_name="Europe/Warsaw").endswith(
+        "📅 Нашёл событие — оно в «Активности»:\n04.12.2026 — Termin płatności"
+    )
+
+    item.properties = {
+        "detected_events": [{"title": f"Spotkanie {n}", "at": f"2026-12-0{n}T08:30:00+00:00"} for n in range(1, 6)]
+    }
+    text = telegram_followup.compose(upload, item, tz_name="Europe/Warsaw")
+    assert "📅 Нашёл события — они в «Активности»:\n01.12.2026, 09:30 — Spotkanie 1" in text
+    assert text.endswith("03.12.2026, 09:30 — Spotkanie 3\n…и ещё 2")
 
 
 # --- ответ бота на сам файл ---
@@ -319,12 +396,20 @@ async def test_на_фото_бот_говорит_что_и_куда_сохра
     assert item_url.endswith(f"/?item={waiting.item_id}")
 
     # Конец пути: распознавание закончилось — досылка приходит на то же фото.
+    # Досылка ждёт автотеггер и называет встречу, найденную в тексте, —
+    # одним сообщением, по часам человека (Варшава зимой: UTC+1).
     upload = await db_session.get(Upload, upload_id)
     upload.transcription_status = "done"
     upload.transcript = MEETING
     await db_session.commit()
-    await telegram_followup.report(upload_id)
+    await recognition_done.finished(upload_id)
+    assert len(sent) == 1
+    await _run_autotag(monkeypatch, [{"title": "Spotkanie z doradcą", "at": "2026-12-04T08:30:00+00:00"}])
+    assert len(sent) == 2
     assert sent[-1]["reply_to"] == 41 and "Jan Kowalski" in sent[-1]["text"]
+    assert sent[-1]["text"].endswith("📅 Нашёл событие — оно в «Активности»:\n04.12.2026, 09:30 — Spotkanie z doradcą")
+    item = await db_session.get(Item, waiting.item_id)
+    assert item.properties["detected_events"] == [{"title": "Spotkanie z doradcą", "at": "2026-12-04T08:30:00+00:00"}]
 
 
 async def test_подпись_к_фото_становится_названием_в_ответе(auth_client, db_session, test_user, sent, monkeypatch):

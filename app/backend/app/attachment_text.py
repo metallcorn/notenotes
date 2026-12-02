@@ -98,6 +98,14 @@ def find_attachments(content: str) -> list[Attachment]:
     return found
 
 
+def referenced_upload_ids(content: str) -> set[uuid.UUID]:
+    """Все загрузки, на которые ссылается заметка: и готовые карточки, и
+    картинки, чьё распознавание ещё идёт (блока вложения у тех пока нет —
+    только ссылка на файл и плейсхолдер)."""
+    ids = (_parse_uuid(m.group(1)) for m in _UPLOAD_ID_RE.finditer(content))
+    return {i for i in ids if i is not None}
+
+
 async def load_transcripts(db: AsyncSession, upload_ids: set[uuid.UUID]) -> dict[uuid.UUID, Upload]:
     if not upload_ids:
         return {}

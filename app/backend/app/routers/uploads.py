@@ -12,7 +12,7 @@ from starlette.responses import FileResponse
 from app.core.config import get_settings
 from app.db import get_db
 from app.deps import ensure_space_access, get_current_user, is_vault_space
-from app import realtime
+from app import autotag, realtime
 from app.attachment_text import remember_extracted_text, set_transcript
 from app.embeddings import reindex_items_with_upload
 from app.models import Upload, User
@@ -593,6 +593,8 @@ async def update_upload_transcript(
 
     await realtime.notify_space(space_id, "items")
     await reindex_items_with_upload(upload_id)
+    # Текст файла исправили — даты и адреса в нём могли измениться.
+    await autotag.enqueue_for_upload(upload_id)
     return {"status": "ok"}
 
 

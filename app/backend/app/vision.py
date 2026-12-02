@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 from sqlalchemy import select
 
-from app import collab, realtime, telegram_followup
+from app import collab, realtime, recognition_done
 from app.attachment_text import set_transcript
 from app.embeddings import reindex_items_with_upload
 from app.core.config import get_settings
@@ -373,9 +373,9 @@ async def run_worker() -> None:
             await _process(upload_id)
         except Exception:
             logger.exception("Необработанная ошибка при анализе изображения %s", upload_id)
-            await telegram_followup.report(upload_id, crashed=True)
+            await recognition_done.finished(upload_id, crashed=True)
         else:
-            await telegram_followup.report(upload_id)
+            await recognition_done.finished(upload_id)
         finally:
             _queue.task_done()
 
