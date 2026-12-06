@@ -484,6 +484,29 @@ async def _none():
     return []
 
 
+class TestСтрокаСобытия:
+    """Жалоба 06.12.2026: сводка читалась как бессмыслица с повторами. К
+    каждому событию после тире шло название заметки-источника: у двух
+    событий из одной новости — одинаковый хвост, у списка дат на год —
+    заголовок про давно прошедший месяц."""
+
+    async def test_названия_заметки_в_строке_нет(self, base, db_session, test_user):
+        item = await base.event_note("Ярмарка мастеров")
+        item.title = "3 марта — первая ярмарка в этом году"
+        item.properties = {"detected_events": [
+            *item.properties["detected_events"],
+            {"at": base.today_local.replace(hour=16).isoformat(), "title": "Концерт на площади"},
+        ]}
+        await db_session.commit()
+
+        text, keyboard = await daily_digest.build_digest(db_session, test_user)
+
+        assert "март" not in text and " — " not in text
+        assert "Ярмарка мастеров" in text and "16:00 Концерт на площади" in text
+        # Источник — за кнопкой «Открыть» в строке каждого события.
+        assert all(any(b.get("url") for b in row) for row in keyboard) and len(keyboard) == 2
+
+
 class TestСобытиеБезВремени:
     """Случай 29.11.2026: событие «29 ноября» в сводку 29-го не попало.
 
@@ -507,7 +530,7 @@ class TestСобытиеБезВремени:
 
         text, keyboard = await daily_digest.build_digest(db_session, test_user)
 
-        assert "📌 День открытых дверей — Письмо" in text
+        assert "📌 День открытых дверей" in text
         assert "00:00" not in text
         assert len(keyboard) == 1
 

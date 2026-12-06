@@ -7,13 +7,21 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
+import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
 from app import tickets
 from app.models import Item, Notification, Space, SpaceMember
+
+
+@pytest.fixture(autouse=True)
+def _now(monkeypatch):
+    """Часы стоят на 10 сентября 2026, 12:00 UTC (14:00 в Варшаве): билеты
+    тестов на 15-е — впереди."""
+    monkeypatch.setattr(tickets, "_now", lambda: datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc))
 
 
 @pytest_asyncio.fixture
@@ -35,7 +43,7 @@ async def ticket(db_session, test_user):
         await db_session.commit()
         return (await db_session.execute(
             select(Notification).where(Notification.payload["item_id"].astext == str(item.id))
-        )).scalar_one()
+        )).scalar_one_or_none()
 
     return make
 
@@ -95,3 +103,27 @@ class TestСсылкаНаРейс:
         assert tickets.extract_flight_number(None, "", "Билет") is None
         # Первый подходящий источник — приоритет у явного поля.
         assert tickets.extract_flight_number("LO 123", "Рейс W6 1234") == "LO123"
+
+
+class TestПрошедшее:
+    """Случай 06.12.2026: билет распознан через два дня после события —
+    напоминание родилось уже просроченным и каждое утро приходило в сводке
+    как «висит, не закрыто»."""
+
+    async def test_событие_прошло_напоминания_нет(self, ticket):
+        assert await ticket("event", start="2026-09-08T19:00:00") is None
+
+    async def test_началось_час_назад_напоминания_нет(self, ticket):
+        assert await ticket("train", start="2026-09-10T13:00:00") is None
+
+    async def test_опережение_прошло_а_событие_впереди_напоминание_есть(self, ticket):
+        """Посадочный загрузили в аэропорту за час до вылета: «за три часа»
+        уже позади, но напомнить ещё есть о чём — уйдёт сразу."""
+        n = await ticket("flight", start="2026-09-10T15:00:00")
+        assert n is not None and _local(n) == "12:00"
+
+    async def test_дата_без_времени_сегодня_ещё_не_прошла(self, ticket):
+        assert await ticket("event", start="2026-09-10") is not None
+
+    async def test_дата_без_времени_вчера_прошла(self, ticket):
+        assert await ticket("event", start="2026-09-09") is None

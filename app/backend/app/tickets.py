@@ -6,7 +6,7 @@ import re
 import json
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pymupdf
@@ -46,7 +46,10 @@ _PROMPT = (
     "(жд/авиа/автобусного/на мероприятие, посадочный талон и т.п.). "
     "Извлеки структурированные данные и ответь ТОЛЬКО JSON-объектом (без "
     "markdown-ограждений и пояснений) со следующими полями:\n"
-    '{"ticket_type": "train|flight|bus|event|other", '
+    '{"is_ticket": "true, если это билет/посадочный талон на ОДНУ '
+    'конкретную поездку или событие; false, если это афиша, программа, '
+    'расписание или анонс с несколькими событиями либо вообще не билет", '
+    '"ticket_type": "train|flight|bus|event|other", '
     '"datetime_start": "дата или дата и время начала в формате ISO 8601, '
     'null если не удалось определить", '
     '"datetime_end": "то же самое для окончания/прибытия, null если не '
@@ -191,6 +194,26 @@ async def _extract(transcript: str) -> dict | None:
         [],
     )
     return _parse_json_response(response.message.content)
+
+
+def _not_a_ticket(data: dict | None) -> bool:
+    """Второе мнение о том, билет ли это. Первое даёт классификация
+    (vision.py по картинке, looks_like_ticket по тексту PDF), и она
+    ошибается на всём, что на билет похоже: афиша с программой на месяц
+    становилась «билетом» на первую дату из неё, остальные даты терялись.
+    Отказ здесь оставляет файл обычным вложением с текстом — и события из
+    него находит автотеггер, все, а не одно. Поля нет или оно не разобрано
+    — верим классификации: старое поведение."""
+    if not data:
+        return False
+    flag = data.get("is_ticket")
+    if isinstance(flag, str):
+        return flag.strip().lower() in ("false", "нет", "no")
+    return flag is False
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _build_properties(upload_id: uuid.UUID, data: dict, code: str | None) -> dict:
@@ -350,6 +373,14 @@ async def _add_event_notification(db: AsyncSession, item: Item, properties: dict
     # мероприятии, не зависящий от того, где автор сейчас физически
     # находится), не UTC (app/user_timezone.py).
     trigger_at = assume_default_timezone(trigger_at, author.timezone if author else None)
+    # Событие уже началось или прошло (билет загрузили задним числом, для
+    # архива) — напоминать не о чем. Без этой проверки напоминание
+    # создавалось сразу просроченным и каждое утро приходило в сводке как
+    # «висит, не закрыто», пока его не закроют руками. Дата без времени —
+    # событие на весь день: считается прошедшим с концом этого дня.
+    date_only = "T" not in str(raw_start) and " " not in str(raw_start).strip()
+    if trigger_at + (timedelta(days=1) if date_only else timedelta(0)) <= _now():
+        return
     ticket_type = properties.get("ticket_type") or "other"
     # Напоминание — ЗАРАНЕЕ, не в момент начала. Если билет распознан уже
     # после этого момента (загрузили посадочный в аэропорту), шлём сразу:
@@ -501,17 +532,25 @@ async def _process(upload_id: uuid.UUID) -> None:
         logger.exception("Ошибка извлечения данных билета %s", upload_id)
         data = None
 
+    declined = _not_a_ticket(data)
+    if declined:
+        logger.info("Файл %s принят за билет, но это не билет — остаётся обычным вложением", upload_id)
+        data = None
+
     if pdf and not data:
         # PDF уже лежит в заметке готовым документом с текстом
         # (pdf_processing) — без структуры он таким и остаётся, статус
         # «done» не трогаем.
-        logger.warning("PDF %s похож на билет, но структуру извлечь не удалось — остаётся документом", upload_id)
+        if not declined:
+            logger.warning("PDF %s похож на билет, но структуру извлечь не удалось — остаётся документом", upload_id)
         return
 
     async with async_session() as db:
         upload = await db.get(Upload, upload_id)
         if upload is not None:
-            upload.transcription_status = "done" if data else STATUS_EMPTY
+            # Не билет — значит, обычная распознанная картинка: текст с неё
+            # прочитан, и статус у неё такой же, как у любой другой.
+            upload.transcription_status = "done" if data or declined else STATUS_EMPTY
             await db.commit()
 
     if not data:

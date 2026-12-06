@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 
@@ -76,6 +76,7 @@ async def test_pdf_ticket_gets_card_title_and_trip_reminder(monkeypatch):
         return extracted
 
     monkeypatch.setattr(tickets, "_extract", fake_extract)
+    monkeypatch.setattr(tickets, "_now", lambda: datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc))
     monkeypatch.setattr(tickets, "_decode_code", lambda upload_id, *, pdf=False: "AZTEC-PAYLOAD" if pdf else None)
     try:
         await tickets._process(upload_id)
@@ -157,3 +158,70 @@ async def test_classifier_reads_yes_no_and_skips_tiny_text(monkeypatch):
         assert await tickets.looks_like_ticket(TRANSCRIPT) is expected, text
     monkeypatch.setattr(tickets, "get_llm_client", lambda: (_ for _ in ()).throw(AssertionError("модель не нужна")))
     assert await tickets.looks_like_ticket("ok") is False
+
+
+async def test_афиша_принятая_за_билет_остаётся_документом(monkeypatch):
+    """Случай 06.12.2026: программу мероприятий на месяц классификация
+    назвала билетом — заметка стала «билетом» на первую дату из афиши, с
+    напоминанием. Разбор полей — второе мнение: «не билет» оставляет файл
+    как был, без карточки и без напоминания."""
+    item_id, upload_id, user_id = await _make_real_pdf_note()
+
+    async def programme(transcript):
+        return {"is_ticket": False, "ticket_type": "event", "datetime_start": "2027-01-02T19:00:00",
+                "title": "Program Domu Kultury, styczeń"}
+
+    monkeypatch.setattr(tickets, "_extract", programme)
+    try:
+        await tickets._process(upload_id)
+        from app.db import async_session as real_async_session
+
+        async with real_async_session() as db:
+            item = await db.get(Item, item_id)
+            assert item.material_type == "note" and "data-doc-attachment" in item.content
+            assert "data-ticket-attachment" not in item.content
+            assert (await db.get(Upload, upload_id)).transcription_status == "done"
+            reminders = (await db.execute(select(Notification).where(Notification.user_id == user_id))).scalars().all()
+            assert reminders == []
+    finally:
+        await _cleanup(item_id, upload_id, user_id)
+
+
+async def test_картинка_афиша_становится_обычной_распознанной_картинкой(monkeypatch):
+    """То же для фото: плейсхолдер «распознаётся» сменяется обычным блоком
+    с текстом, статус — «готово», как у любой распознанной картинки."""
+    from app.db import async_session as real_async_session
+    from app.vision import placeholder_text
+
+    item_id, upload_id, user_id = await _make_real_pdf_note()
+    async with real_async_session() as db:
+        upload = await db.get(Upload, upload_id)
+        upload.filename, upload.content_type, upload.transcription_status = "afisz.jpg", "image/jpeg", "processing"
+        item = await db.get(Item, item_id)
+        item.content = f"![afisz.jpg](/api/uploads/{upload_id})\n\n{placeholder_text(upload_id)}\n"
+        await db.commit()
+
+    async def programme(transcript):
+        return {"is_ticket": "false", "ticket_type": "event", "datetime_start": "2027-01-02T19:00:00", "title": "Program"}
+
+    monkeypatch.setattr(tickets, "_extract", programme)
+    try:
+        await tickets._process(upload_id)
+        async with real_async_session() as db:
+            item = await db.get(Item, item_id)
+            assert item.material_type == "note"
+            assert placeholder_text(upload_id) not in item.content and "data-ticket-attachment" not in item.content
+            assert (await db.get(Upload, upload_id)).transcription_status == "done"
+            reminders = (await db.execute(select(Notification).where(Notification.user_id == user_id))).scalars().all()
+            assert reminders == []
+    finally:
+        await _cleanup(item_id, upload_id, user_id)
+
+
+def test_без_поля_is_ticket_верим_классификации():
+    assert tickets._not_a_ticket({"ticket_type": "train"}) is False
+    assert tickets._not_a_ticket({"is_ticket": True}) is False
+    assert tickets._not_a_ticket({"is_ticket": None}) is False
+    assert tickets._not_a_ticket(None) is False
+    assert tickets._not_a_ticket({"is_ticket": False}) is True
+    assert tickets._not_a_ticket({"is_ticket": "False"}) is True
