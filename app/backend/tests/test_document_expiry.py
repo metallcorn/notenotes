@@ -193,11 +193,16 @@ class TestЗаведениеНапоминаний:
         документ: срок у него не истекает, и вести человека из
         напоминания в середину переписки вместо самой книжки —
         бессмысленно.
+
+        Срок в тесте — от сегодняшнего дня: с записанной датой тест
+        13.12.2026 стал проходить впустую (срок прошёл — заводить нечего),
+        а контрольный рядом упал и остановил деплой.
         """
+        soon = f"{date.today() + timedelta(days=90):%d.%m.%Y}"
         dialog = Item(
             space_id=base.space.id, author_id=test_user.id, material_type="dialog",
             title="Telegram", properties={"messages": []},
-            content="Ты: когда техосмотр?\nАссистент: Warunki normalne do dnia 10.12.2026",
+            content=f"Ты: когда техосмотр?\nАссистент: Warunki normalne do dnia {soon}",
         )
         db_session.add(dialog)
         await db_session.commit()
@@ -208,11 +213,12 @@ class TestЗаведениеНапоминаний:
 
     async def test_тот_же_срок_в_заметке_заводится(self, base, db_session, monkeypatch, test_user):
         """Контроль к тесту выше: исключён именно диалог, а не сам разбор."""
-        await base.note("Warunki normalne do dnia 10.12.2026", title="Сервисная книжка")
+        soon = f"{date.today() + timedelta(days=90):%d.%m.%Y}"
+        await base.note(f"Warunki normalne do dnia {soon}", title="Сервисная книжка")
         dialog = Item(
             space_id=base.space.id, author_id=test_user.id, material_type="dialog",
             title="Telegram", properties={"messages": []},
-            content="Ассистент: Warunki normalne do dnia 10.12.2026",
+            content=f"Ассистент: Warunki normalne do dnia {soon}",
         )
         db_session.add(dialog)
         await db_session.commit()
