@@ -673,12 +673,16 @@ def _lead_text(lead: timedelta) -> str:
 
 
 async def _already_reminded(
-    db: AsyncSession, item: Item, upload_id: str | None, event_at: datetime, lead: timedelta
+    db: AsyncSession, item: Item, upload_id: str | None, event_at: datetime, lead: timedelta, label: str
 ) -> bool:
     """Есть ли уже напоминание об этой поездке. Повторное распознавание
     («Распознать снова») не должно давать второе; не должен и тот же файл,
     пересланный дважды: загрузки в спейсе не дублируются, и обе заметки
-    ссылаются на один файл. У напоминаний, созданных до 13.12, времени
+    ссылаются на один файл. Не должна и та же поездка из другого файла в
+    другой заметке: квитанцию присылают при покупке, посадочный — перед
+    вылетом. Отправиться дважды в одну минуту нельзя, так что на вид
+    билета (label — начало заголовка напоминания) и минуту хватит одного
+    напоминания у человека. У напоминаний, созданных до 13.12, времени
     события в payload нет — оно восстанавливается из времени срабатывания
     (тогда опережение всегда было полным)."""
     rows = (
@@ -697,7 +701,7 @@ async def _already_reminded(
         other_at = known or row.trigger_at + lead
         if abs(other_at - event_at) > _SAME_EVENT:
             continue
-        if payload.get("item_id") == str(item.id):
+        if payload.get("item_id") == str(item.id) or row.title.startswith(f"{label}:"):
             return True
         if not upload_id:
             continue
@@ -770,11 +774,11 @@ async def _add_event_notifications(
         if landed:
             trigger_at = max(landed)
         upload_id = properties.get("upload_id")
-        if await _already_reminded(db, item, upload_id, event_at, full_lead):
+        label = _TICKET_LABELS.get(ticket_type, _TICKET_LABELS["other"])
+        if await _already_reminded(db, item, upload_id, event_at, full_lead, label):
             continue
 
         title = properties.get("title") or note_title
-        label = _TICKET_LABELS.get(ticket_type, _TICKET_LABELS["other"])
         location_from = properties.get("location_from") or ""
         location_to = properties.get("location_to") or ""
         body = f"{location_from}{' → ' if location_from and location_to else ''}{location_to}"

@@ -339,6 +339,43 @@ async def test_один_файл_в_двух_заметках_напоминае
         await _cleanup(item_id, upload_id, user_id)
 
 
+async def test_та_же_поездка_из_другого_файла_в_другой_заметке_напоминает_один_раз(monkeypatch):
+    """Квитанция прислана при покупке, посадочные — перед вылетом, в
+    другую заметку. Рейсы те же — напоминаний по одному. Концерт в ту же
+    минуту — не тот же рейс, о нём напомним отдельно."""
+    item_id, upload_id, user_id = await _make_real_pdf_note()
+    from app.db import async_session as real_async_session
+
+    async with real_async_session() as db:
+        first = await db.get(Item, item_id)
+        passes = Upload(space_id=first.space_id, author_id=user_id, filename="boarding.pdf", content_type="application/pdf",
+                        transcription_status="done", transcript="BOARDING PASS KOWALSKI/JAN")
+        db.add(passes)
+        await db.flush()
+        card = pdf_processing.serialize_document_attachment(f"/api/uploads/{passes.id}", "boarding.pdf")
+        second = Item(space_id=first.space_id, author_id=user_id, material_type="note", title="boarding.pdf", content=f"{card}\n")
+        db.add(second)
+        await db.commit()
+        passes_id, second_id = passes.id, second.id
+    try:
+        _patch(monkeypatch, ITINERARY)
+        await tickets._process(upload_id)
+        concert = {"ticket_type": "event", "datetime_start": FLIGHTS[1]["datetime_start"], "timezone_from": "Europe/Berlin",
+                   "location_from": "Sala Przykładowa", "title": "Концерт"}
+        _patch(monkeypatch, {"tickets": [*FLIGHTS[:2], concert]})
+        await tickets._process(passes_id)
+        async with real_async_session() as db:
+            assert (await db.get(Item, second_id)).content.count("<div data-ticket-attachment ") == 3
+        titles = sorted(n.title for n in await _reminders(user_id))
+        assert titles == sorted([f"Авиабилет: {t['title']}" for t in FLIGHTS] + ["Билет на мероприятие: Концерт"])
+    finally:
+        async with real_async_session() as db:
+            await db.delete(await db.get(Item, second_id))
+            await db.delete(await db.get(Upload, passes_id))
+            await db.commit()
+        await _cleanup(item_id, upload_id, user_id)
+
+
 async def test_напоминание_старого_образца_не_дублируется(monkeypatch):
     """До 13.12 у заметки было одно напоминание — на начало «общего»
     билета, без времени события в payload. После перераспознавания первый
