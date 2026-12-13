@@ -97,7 +97,9 @@ _PROMPT = (
     '"title": "короткое (до 60 символов) название именно этого рейса или '
     "поездки, например 'Москва — Тула, 15.08'\"}\n"
     "Если что-то не удаётся определить — используй null, не выдумывай "
-    "значения."
+    "значения. Год, если он на билете не напечатан (на посадочных талонах "
+    "пишут просто «08DEC»), выбирай так, чтобы дата была ближайшей к "
+    "сегодняшней: сегодняшняя дата стоит в первой строке текста."
 )
 
 
@@ -194,12 +196,37 @@ def _decode_codes(upload_id: uuid.UUID, *, pdf: bool = False) -> list[str]:
             sources = [path]
         for source in sources:
             with Image.open(source) as img:
-                for result in zxingcpp.read_barcodes(img):
-                    if result.text and result.text not in codes:
-                        codes.append(result.text)
+                for text in _read_codes(img):
+                    if text not in codes:
+                        codes.append(text)
     except Exception:
         logger.exception("Ошибка декодирования QR/штрихкода для %s", upload_id)
     return codes
+
+
+# Больше этого увеличенный снимок в память не берём: на сервере 4 ГБ.
+_MAX_UPSCALED_PIXELS = 16_000_000
+
+
+def _read_codes(img: Image.Image) -> list[str]:
+    """Коды с одной картинки. Не нашлось — ещё попытки на увеличенном
+    снимке: фотография бумажного посадочного из мессенджера сжата до
+    1280 точек по длинной стороне, и полоска PDF417 на ней слишком мелкая
+    — как есть не читается, увеличенная вдвое читается (замер на живом
+    снимке: другие приёмы — контраст, резкость — не помогли)."""
+    found = [r.text for r in zxingcpp.read_barcodes(img) if r.text]
+    if found:
+        return found
+    gray = img.convert("L")
+    for factor in (2, 3):
+        if gray.width * gray.height * factor * factor > _MAX_UPSCALED_PIXELS:
+            break
+        bigger = gray.resize((gray.width * factor, gray.height * factor), Image.LANCZOS)
+        for binarizer in (zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram):
+            found = [r.text for r in zxingcpp.read_barcodes(bigger, binarizer=binarizer) if r.text]
+            if found:
+                return found
+    return []
 
 
 def _assign_codes(tickets: list[dict], codes: list[str]) -> list[str | None]:
@@ -377,12 +404,12 @@ async def _best_reading(texts: list[str], codes: list[str]) -> tuple[dict | None
     запросе не помогли: модель читала только первый."""
     readings: list[tuple[dict | None, list[dict], bool]] = []
     answers = await asyncio.gather(*(_extract(text) for text in texts), return_exceptions=True)
-    for answer in answers:
+    for text, answer in zip(texts, answers):
         if isinstance(answer, BaseException):
             logger.error("Ошибка извлечения данных билета", exc_info=answer)
             continue
         declined = _not_a_ticket(answer)
-        readings.append((answer, [] if declined else _tickets_of(answer, codes), declined))
+        readings.append((answer, [] if declined else _tickets_of(answer, codes, text), declined))
     if not readings:
         return None, [], False
     best = max(readings, key=lambda r: sum(_complete(t) for t in r[1]))
@@ -396,7 +423,7 @@ async def _extract(text: str) -> dict | None:
     response = await client.chat(
         [
             Message(role="system", content=_PROMPT),
-            Message(role="user", content=text[:_MAX_TEXT_CHARS]),
+            Message(role="user", content=f"Сегодня: {_now().date().isoformat()}\n\n{text[:_MAX_TEXT_CHARS]}"),
         ],
         [],
     )
@@ -430,10 +457,74 @@ def _not_a_ticket(data: dict | None) -> bool:
 _TICKET_FIELDS = ("datetime_start", "datetime_end", "location_from", "location_to", "seat", "flight_number", "title")
 
 
-def _tickets_of(data: dict | None, codes: list[str] | None = None) -> list[dict]:
+_ISO_YEAR_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(.*)$", re.DOTALL)
+_FAR_FROM_TODAY = timedelta(days=366)
+
+
+_MONTH_STEMS = (
+    "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+    "|sty|lut|kwi|maj|cze|lip|sie|wrz|pa[zź]|lis|gru"
+    "|янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек"
+)
+
+
+def _year_printed(year: int, text: str) -> bool:
+    """Есть ли год в тексте билета: четырьмя цифрами или двумя в конце
+    даты («08.12.26», «08DEC26», «8 Dec '26»). Месяц словом — только из
+    списка: иначе годом становится номер выхода («16:35 GATE 23»)."""
+    short = f"{year % 100:02d}"
+    numeric = rf"\d{{1,2}}[./-]\d{{1,2}}[./-]{short}(?![\d:])"
+    worded = rf"(?<![\d:])\d{{1,2}}\s?(?:{_MONTH_STEMS})[a-zа-яё]*\.?,?\s?'?{short}(?![\d:])"
+    return bool(
+        re.search(rf"(?<!\d){year}(?!\d)", text)
+        or re.search(numeric, text)
+        or re.search(worded, text, re.IGNORECASE)
+    )
+
+
+def _settle_year(ticket: dict, text: str | None) -> dict:
+    """Год, которого на билете нет. На посадочном печатают «08DEC», и год
+    модель берёт из головы: сегодняшний талон становился билетом
+    трёхлетней давности — без напоминания и с чужой датой на карточке.
+    Подсказка в запросе это лечит, но ответ модели — не гарантия: если год
+    в тексте не напечатан, а дата вышла дальше года от сегодня, берём
+    ближайшую к сегодня такую дату. Напечатанный год и дату в пределах
+    года не трогаем — билет на следующее лето остаётся на следующее лето."""
+    m = _ISO_YEAR_RE.match(str(ticket.get("datetime_start") or "").strip())
+    if not m or not text:
+        return ticket
+    today = _now().date()
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+    def on(y: int):
+        try:
+            return today.replace(year=y, month=month, day=day)
+        except ValueError:
+            return None
+
+    stated = on(year)
+    if stated is None or abs(stated - today) <= _FAR_FROM_TODAY or _year_printed(year, text):
+        return ticket
+    nearby = [d for d in (on(today.year + shift) for shift in (-1, 0, 1)) if d]
+    if not nearby:
+        return ticket
+    shift = min(nearby, key=lambda d: abs(d - today)).year - year
+    fixed = dict(ticket)
+    for key in ("datetime_start", "datetime_end"):
+        part = _ISO_YEAR_RE.match(str(ticket.get(key) or "").strip())
+        if part:
+            fixed[key] = f"{int(part.group(1)) + shift:04d}-{part.group(2)}-{part.group(3)}{part.group(4)}"
+    # В названии модель могла написать тот же выдуманный год.
+    if str(year) in str(fixed.get("title") or ""):
+        fixed["title"] = None
+    return fixed
+
+
+def _tickets_of(data: dict | None, codes: list[str] | None = None, text: str | None = None) -> list[dict]:
     """Билеты из ответа модели: список tickets или, по-старому, один
     объект с полями билета. Пустые элементы отбрасываются. codes —
-    штрихкоды файла: по ним выправляется направление рейса."""
+    штрихкоды файла: по ним выправляется направление рейса. text — то,
+    что читала модель: по нему проверяется год (_settle_year)."""
     if not data:
         return []
     legs = _boarding_legs(codes or [])
@@ -445,7 +536,7 @@ def _tickets_of(data: dict | None, codes: list[str] | None = None) -> list[dict]
         # билет, а обрывок: упомянутый для справки рейс, строка итога.
         found = [t for t in found if t.get("datetime_start")]
     result = []
-    for ticket in _fill_zones([_fix_direction(t, legs) for t in found[:_MAX_TICKETS]]):
+    for ticket in _fill_zones([_fix_direction(_settle_year(t, text), legs) for t in found[:_MAX_TICKETS]]):
         ticket = _with_local_times(ticket)
         if not str(ticket.get("title") or "").strip():
             ticket["title"] = _route_title(ticket)

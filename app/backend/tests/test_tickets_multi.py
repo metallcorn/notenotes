@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from PIL import Image
 from sqlalchemy import select
 
 from app import pdf_processing, telegram_followup, tickets
@@ -423,6 +424,111 @@ async def test_один_текст_не_билет_другой_упал(monkeyp
 
     monkeypatch.setattr(tickets, "_extract", fake_extract)
     assert await tickets._best_reading(["текст", "слой"], []) == ({"is_ticket": False}, [], True)
+
+
+class TestГодКоторогоНетНаБилете:
+    """На посадочном печатают «08DEC», год модель выдумывает."""
+
+    TODAY = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    PASS = "BOARDING PASS KOWALSKI/JAN FLIGHT ZZ101 DATE: 08DEC BOARDING TIME: 16:35 GATE 23"
+
+    def _settle(self, monkeypatch, start, text, end=None):
+        monkeypatch.setattr(tickets, "_now", lambda: self.TODAY)
+        fixed = tickets._settle_year({"datetime_start": start, "datetime_end": end, "title": "Poznań — Monachium"}, text)
+        return fixed["datetime_start"], fixed["datetime_end"]
+
+    def test_выдуманный_год_заменяется_ближайшим(self, monkeypatch):
+        assert self._settle(monkeypatch, "2023-12-08T17:05:00", self.PASS, "2023-12-08T18:10:00") == (
+            "2026-12-08T17:05:00", "2026-12-08T18:10:00")
+
+    def test_январский_рейс_в_декабре_это_следующий_год(self, monkeypatch):
+        assert self._settle(monkeypatch, "2024-01-05", "DATE: 05JAN")[0] == "2027-01-05"
+
+    def test_вчерашний_талон_остаётся_вчерашним(self, monkeypatch):
+        assert self._settle(monkeypatch, "2023-11-30T10:00:00", "DATE: 30NOV")[0] == "2026-11-30T10:00:00"
+
+    def test_напечатанный_год_не_трогаем(self, monkeypatch):
+        for text in ("Data: 08.12.2023", "DATE: 08DEC23", "8 Dec '23", "Wylot 08-12-23 17:05", "8 grudnia 23", "8 декабря 23 г."):
+            assert self._settle(monkeypatch, "2023-12-08T17:05:00", text)[0] == "2023-12-08T17:05:00", text
+
+    def test_час_вылета_и_номер_выхода_годом_не_считаются(self, monkeypatch):
+        assert self._settle(monkeypatch, "2023-12-08T23:00:00", "DATE: 08DEC 23:00 GATE 23 SEAT 23A")[0] == "2026-12-08T23:00:00"
+
+    def test_дату_в_пределах_года_оставляем_модели(self, monkeypatch):
+        """Билет на фестиваль следующим летом: года на нём нет, но и
+        ближайшее 10 июля — прошедшее."""
+        assert self._settle(monkeypatch, "2027-07-10T19:00:00", "10 lipca, 19:00")[0] == "2027-07-10T19:00:00"
+
+    def test_29_февраля_не_роняет_разбор(self, monkeypatch):
+        assert self._settle(monkeypatch, "2024-02-29T08:00:00", "DATE: 29FEB")[0] == "2024-02-29T08:00:00"
+
+    async def test_модель_получает_сегодняшнюю_дату(self, monkeypatch):
+        seen = []
+
+        class FakeClient:
+            async def chat(self, messages, tools):
+                seen.extend(messages)
+                return type("R", (), {"message": type("M", (), {"content": "{}"})()})()
+
+        monkeypatch.setattr(tickets, "_now", lambda: self.TODAY)
+        monkeypatch.setattr(tickets, "get_llm_client", lambda: FakeClient())
+        await tickets._extract(self.PASS)
+        assert seen[-1].content.startswith("Сегодня: 2026-12-01\n\nBOARDING PASS")
+
+    async def test_год_правится_по_тексту_который_читала_модель(self, monkeypatch):
+        async def fake_extract(text):
+            return {"tickets": [{**FLIGHTS[0], "datetime_start": "2023-12-08T17:05:00", "datetime_end": "2023-12-08T18:10:00"}]}
+
+        monkeypatch.setattr(tickets, "_extract", fake_extract)
+        monkeypatch.setattr(tickets, "_now", lambda: self.TODAY)
+        _, found, _ = await tickets._best_reading([self.PASS], [])
+        assert found[0]["datetime_start"] == "2026-12-08T17:05:00+01:00"
+
+
+class TestКодСФотографии:
+    """Снимок бумажного посадочного из мессенджера: код мелкий, как есть
+    не читается."""
+
+    def _reader(self, monkeypatch, min_width):
+        sizes = []
+
+        def fake_read(img, **kwargs):
+            sizes.append(img.size)
+            return [type("R", (), {"text": "M1KOWALSKI/JAN"})()] if img.width >= min_width else []
+
+        monkeypatch.setattr(tickets.zxingcpp, "read_barcodes", fake_read)
+        return sizes
+
+    def test_читается_с_первого_раза_без_увеличения(self, monkeypatch):
+        sizes = self._reader(monkeypatch, 100)
+        assert tickets._read_codes(Image.new("RGB", (1280, 720), "white")) == ["M1KOWALSKI/JAN"]
+        assert sizes == [(1280, 720)]
+
+    def test_не_прочитался_пробуем_увеличенный(self, monkeypatch):
+        sizes = self._reader(monkeypatch, 2000)
+        assert tickets._read_codes(Image.new("RGB", (1280, 720), "white")) == ["M1KOWALSKI/JAN"]
+        assert sizes == [(1280, 720), (2560, 1440)]
+
+    def test_большой_снимок_не_раздуваем(self, monkeypatch):
+        sizes = self._reader(monkeypatch, 10**6)
+        assert tickets._read_codes(Image.new("L", (4000, 3000))) == []
+        assert sizes == [(4000, 3000)]
+
+
+def test_досылка_в_telegram_говорит_о_считанном_коде():
+    upload_id = uuid.uuid4()
+    upload = Upload(id=upload_id, filename="pass.jpg", content_type="image/jpeg", transcription_status="done")
+
+    def text(codes):
+        listed = [tickets._build_properties(upload_id, tickets._with_local_times(t), c) for t, c in zip(FLIGHTS, codes)]
+        item = Item(title="Перелёт", material_type="ticket", content="",
+                    properties=tickets._merge_properties({}, upload_id, listed, "Europe/Warsaw"))
+        return telegram_followup.compose(upload, item)
+
+    hint = "Код считан — откройте и нажмите «Предъявить билет»."
+    assert text(["M1KOWALSKI/JAN"]).endswith(f"Poznań → Monachium\n{hint}")
+    assert text([None, "M1KOWALSKI/JAN"]).endswith(f"Monachium → Lizbona\n{hint}")
+    assert "Код" not in text([None])
 
 
 def test_досылка_в_telegram_называет_каждый_рейс():

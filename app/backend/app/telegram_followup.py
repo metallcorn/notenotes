@@ -142,6 +142,15 @@ def _tickets_of_upload(item: Item, upload_id: uuid.UUID) -> list[dict]:
     return [t for t in note_tickets(item.properties) if t.get("upload_id") == str(upload_id)]
 
 
+def _code_hint(tickets: list[dict]) -> list[str]:
+    """Строка о считанном штрихкоде. Код читается не с каждого снимка, а
+    кнопка «Предъявить билет» есть только у карточки с кодом — без этой
+    строки человек открывает заметку за кодом и не знает, ждать ли его."""
+    if not any(t.get("code") for t in tickets):
+        return []
+    return ["Код считан — откройте и нажмите «Предъявить билет»."]
+
+
 def _ticket_text(item: Item, tickets: list[dict]) -> str:
     from app.tickets import _TICKET_LABELS  # отложенно: tickets импортирует этот модуль
 
@@ -155,7 +164,7 @@ def _ticket_text(item: Item, tickets: list[dict]) -> str:
         route = " → ".join(p for p in (ticket.get("location_from"), ticket.get("location_to")) if p)
         if route:
             lines.append(route)
-        return "\n".join(lines)
+        return "\n".join(lines + _code_hint(tickets))
     # Несколько билетов в одном файле (пересадки, «туда и обратно») —
     # строка на каждый: человек видит, что файл разобран по рейсам.
     lines = [f"🎫 Билеты ({len(tickets)}): «{title}»"]
@@ -164,7 +173,7 @@ def _ticket_text(item: Item, tickets: list[dict]) -> str:
         when = _ticket_when(ticket["datetime_start"]) if ticket.get("datetime_start") else ""
         line = " · ".join(p for p in (when, route) if p)
         lines.append(f"• {line}" if line else "• без даты и маршрута")
-    return "\n".join(lines)
+    return "\n".join(lines + _code_hint(tickets))
 
 
 def _events_text(item: Item, tz_name: str | None) -> str:
