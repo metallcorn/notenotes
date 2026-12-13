@@ -265,6 +265,32 @@ async def test_квитанция_на_четыре_рейса_четыре_ка
         await _cleanup(item_id, upload_id, user_id)
 
 
+async def test_трансфер_до_аэропорта_не_сдвигает_напоминание_о_рейсе(monkeypatch):
+    """Концом поездки на машине модель ставит время вылета. Напоминание о
+    рейсе — по-прежнему за три часа, а не в минуту вылета. После прилёта,
+    наоборот: машина через десять минут — напоминаем по прилёте."""
+    item_id, upload_id, user_id = await _make_real_pdf_note()
+    rides = [
+        FLIGHTS[1],
+        {"ticket_type": "other", "datetime_start": "2026-12-09T00:05:00", "timezone_from": "Europe/Lisbon",
+         "location_from": "Lotnisko Lizbona", "location_to": "Hotel Przykładowy", "title": "Трансфер в отель"},
+        {"ticket_type": "other", "datetime_start": "2026-12-12T03:30:00", "datetime_end": "2026-12-12T07:10:00",
+         "timezone_from": "Europe/Lisbon", "location_from": "Hotel Przykładowy", "location_to": "Lotnisko Lizbona",
+         "title": "Трансфер в аэропорт"},
+        FLIGHTS[2],
+    ]
+    _patch(monkeypatch, {"is_ticket": True, "title": "Поездка", "tickets": rides})
+    try:
+        await tickets._process(upload_id)
+        lisbon = ZoneInfo("Europe/Lisbon")
+        when = {n.title.split(": ", 1)[1]: (n.trigger_at.astimezone(lisbon).strftime("%d.%m %H:%M"), n.body) for n in await _reminders(user_id)}
+        assert when["Трансфер в отель"][0] == "08.12 23:55" and "Пересадка: отправление в 00:05, через 10 мин" in when["Трансфер в отель"][1]
+        assert when["Трансфер в аэропорт"][0] == "12.12 02:30"
+        assert when[FLIGHTS[2]["title"]][0] == "12.12 04:10" and "Пересадка" not in when[FLIGHTS[2]["title"]][1]
+    finally:
+        await _cleanup(item_id, upload_id, user_id)
+
+
 async def test_два_посадочных_ответ_двумя_объектами(monkeypatch):
     """Именно этот ответ 13.12 отбрасывался целиком."""
     item_id, upload_id, user_id = await _make_real_pdf_note()

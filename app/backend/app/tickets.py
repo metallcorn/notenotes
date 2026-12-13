@@ -731,7 +731,12 @@ async def _add_event_notifications(
     timeline — все билеты заметки (из всех файлов): по ним видно пересадку."""
     author = await db.get(User, item.author_id)
     tz_name = author.timezone if author else None
-    arrivals = [a for a in (_instant(t.get("datetime_end"), tz_name) for t in (timeline or tickets)) if a]
+    # Пересадку ищем только после перелёта: в воздухе телефон молчит. У
+    # наземной поездки «конец» ненадёжен — у трансфера до аэропорта модель
+    # ставит туда время самого вылета, и напоминание о рейсе уехало бы на
+    # минуту вылета.
+    flights = [t for t in (timeline or tickets) if t.get("ticket_type") == "flight"]
+    arrivals = [a for a in (_instant(t.get("datetime_end"), tz_name) for t in flights) if a]
     for properties in tickets:
         raw_start = properties.get("datetime_start")
         # Реальный найденный баг: наивное время билета (без пояса)
@@ -761,7 +766,7 @@ async def _add_event_notifications(
         trigger_at = event_at - full_lead
         # Пересадка короче опережения: «через 3 ч вылет» посреди
         # предыдущего рейса бессмысленно — напоминаем по прилёте.
-        landed = [a for a in arrivals if trigger_at < a <= event_at]
+        landed = [a for a in arrivals if trigger_at < a < event_at]
         if landed:
             trigger_at = max(landed)
         upload_id = properties.get("upload_id")
