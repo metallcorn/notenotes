@@ -52,6 +52,15 @@ const TICKET_LABELS: Record<string, string> = {
   other: "Билет",
 };
 
+// Время на билете — местное для места отправления: рейс из другой страны
+// хранится со своим смещением («06:45+04:00»), и показывать надо те же
+// 06:45, что напечатаны на билете, а не пересчёт в пояс браузера.
+// Напоминание и календарь считаются от настоящего момента — им смещение
+// нужно, поэтому убираем его только для показа.
+function wallClock(value: string): string {
+  return value.replace(/[+-]\d{2}:\d{2}$/, "");
+}
+
 function formatDateTime(value: string): string {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return value;
@@ -155,7 +164,7 @@ function TicketQrOverlay({
       )}
       {(datetimeStart || seat) && (
         <div className="text-center text-sm text-subtle">
-          {datetimeStart && formatDateTime(datetimeStart)}
+          {datetimeStart && formatDateTime(wallClock(datetimeStart))}
           {datetimeStart && seat && " · "}
           {seat}
         </div>
@@ -186,6 +195,14 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
   const [reminderDone, setReminderDone] = useState(false);
   const createReminder = useCreateReminder();
   const reprocess = useReprocessUpload();
+  // PDF распознаётся заново в фоне, карточка при этом не исчезает —
+  // крутим значок, пока сервер её не заменит; полутора минут хватает.
+  const [pdfReprocessing, setPdfReprocessing] = useState(false);
+  useEffect(() => {
+    if (!pdfReprocessing) return;
+    const timer = setTimeout(() => setPdfReprocessing(false), 90_000);
+    return () => clearTimeout(timer);
+  }, [pdfReprocessing]);
   const cardRef = useRef<HTMLDivElement>(null);
 
   const isPdf = filename.toLowerCase().endsWith(".pdf");
@@ -199,11 +216,17 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
   // распознать заново, в отличие от документов/картинок в заметке
   // (DocumentAttachmentCard.tsx) — а OCR вероятностный, реально ловили
   // случай, когда дата мероприятия крупным чётким текстом на самой
-  // картинке, но vision-модель её не расшифровала. Билет всегда собран
-  // из картинки (tickets.py запускается только из vision.py) — PDF сюда
-  // не попадает, isPdf оставляем как есть на всякий случай.
+  // картинке, но vision-модель её не расшифровала.
   async function handleReprocess() {
-    if (!uploadId || isPdf || typeof getPos !== "function") return;
+    if (!uploadId || typeof getPos !== "function") return;
+    if (isPdf) {
+      // У PDF плейсхолдера нет: карточки остаются на месте, пока сервер
+      // не разберёт файл заново, и он сам заменит их новыми (tickets.py,
+      // _swap_cards). Не вышло — прежние карточки так и останутся.
+      await reprocess.mutateAsync(uploadId);
+      setPdfReprocessing(true);
+      return;
+    }
     // Тот же плейсхолдер, что vision.py.placeholder_text() — именно его
     // ищет и заменяет tickets.py, когда распознавание закончится снова.
     const placeholder = `⏳ Описание изображения ${uploadId} обрабатывается…`;
@@ -219,7 +242,12 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
 
   const googleCalendarUrl = (() => {
     if (!datetimeStart) return null;
-    const fmt = (iso: string) => iso.replace(/[-:]/g, "").replace(/\.\d+$/, "");
+    // Время со смещением — в UTC с «Z»: «+04:00» после вычистки двоеточий
+    // и дефисов Google Calendar не понимает.
+    const fmt = (iso: string) =>
+      (/[+-]\d{2}:\d{2}$/.test(iso) ? new Date(iso).toISOString().replace(/\.\d+/, "") : iso)
+        .replace(/[-:]/g, "")
+        .replace(/\.\d+$/, "");
     const end = datetimeEnd || datetimeStart;
     const params = new URLSearchParams({ action: "TEMPLATE", text: title || label, dates: `${fmt(datetimeStart)}/${fmt(end)}` });
     if (locationFrom) params.set("location", locationFrom);
@@ -295,7 +323,7 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
           </span>
           {datetimeStart && (
             <span className="shrink-0 text-xs font-extrabold uppercase tracking-wider text-nav-muted">
-              {new Date(datetimeStart).toLocaleDateString(dateLocale, { day: "numeric", month: "short" }).replace(".", "")}
+              {new Date(wallClock(datetimeStart)).toLocaleDateString(dateLocale, { day: "numeric", month: "short" }).replace(".", "")}
             </span>
           )}
         </button>
@@ -306,7 +334,7 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
               <div className="truncate text-[26px] font-extrabold leading-none tracking-tight">{locationFrom || "—"}</div>
               {datetimeStart && (
                 <div className="mt-1 text-[13px] font-bold text-nav-muted">
-                  {new Date(datetimeStart).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit" })}
+                  {new Date(wallClock(datetimeStart)).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit" })}
                 </div>
               )}
             </div>
@@ -319,7 +347,7 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
                   <div className="truncate text-[26px] font-extrabold leading-none tracking-tight">{locationTo}</div>
                   {datetimeEnd && (
                     <div className="mt-1 text-[13px] font-bold text-nav-muted">
-                      {new Date(datetimeEnd).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit" })}
+                      {new Date(wallClock(datetimeEnd)).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit" })}
                     </div>
                   )}
                 </div>
@@ -425,14 +453,14 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
           >
             <Download size={14} />
           </a>
-          {!isPdf && uploadId && (
+          {uploadId && (
             <button
               onClick={handleReprocess}
-              disabled={reprocess.isPending}
+              disabled={reprocess.isPending || pdfReprocessing}
               title="Распознать заново"
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl hover:bg-white/10 hover:text-nav-text disabled:opacity-50"
             >
-              <RefreshCw size={14} className={reprocess.isPending ? "animate-spin" : ""} />
+              <RefreshCw size={14} className={reprocess.isPending || pdfReprocessing ? "animate-spin" : ""} />
             </button>
           )}
           {rawText && (

@@ -125,21 +125,45 @@ def snippet(text: str) -> str:
     return f"{result}…" if cut else result
 
 
-def _ticket_text(item: Item) -> str:
+def _ticket_when(raw: object) -> str:
+    """Дата и время как на билете — по месту отправления, без пересчёта."""
+    text = str(raw).strip()
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    date_only = "T" not in text and " " not in text
+    return parsed.strftime("%d.%m.%Y" if date_only else "%d.%m.%Y, %H:%M")
+
+
+def _tickets_of_upload(item: Item, upload_id: uuid.UUID) -> list[dict]:
+    from app.tickets import note_tickets  # отложенно: tickets импортирует этот модуль
+
+    return [t for t in note_tickets(item.properties) if t.get("upload_id") == str(upload_id)]
+
+
+def _ticket_text(item: Item, tickets: list[dict]) -> str:
     from app.tickets import _TICKET_LABELS  # отложенно: tickets импортирует этот модуль
 
-    props = item.properties or {}
-    label = _TICKET_LABELS.get(props.get("ticket_type") or "other", _TICKET_LABELS["other"])
-    lines = [f"🎫 {label}: «{(item.title or '').strip() or 'Без названия'}»"]
-    start = props.get("datetime_start")
-    if start:
-        try:
-            lines.append(datetime.fromisoformat(str(start)).strftime("%d.%m.%Y, %H:%M"))
-        except ValueError:
-            lines.append(str(start))
-    route = " → ".join(p for p in (props.get("location_from"), props.get("location_to")) if p)
-    if route:
-        lines.append(route)
+    title = (item.title or "").strip() or "Без названия"
+    if len(tickets) == 1:
+        ticket = tickets[0]
+        label = _TICKET_LABELS.get(ticket.get("ticket_type") or "other", _TICKET_LABELS["other"])
+        lines = [f"🎫 {label}: «{title}»"]
+        if ticket.get("datetime_start"):
+            lines.append(_ticket_when(ticket["datetime_start"]))
+        route = " → ".join(p for p in (ticket.get("location_from"), ticket.get("location_to")) if p)
+        if route:
+            lines.append(route)
+        return "\n".join(lines)
+    # Несколько билетов в одном файле (пересадки, «туда и обратно») —
+    # строка на каждый: человек видит, что файл разобран по рейсам.
+    lines = [f"🎫 Билеты ({len(tickets)}): «{title}»"]
+    for ticket in tickets:
+        route = " → ".join(p for p in (ticket.get("location_from"), ticket.get("location_to")) if p)
+        when = _ticket_when(ticket["datetime_start"]) if ticket.get("datetime_start") else ""
+        line = " · ".join(p for p in (when, route) if p)
+        lines.append(f"• {line}" if line else "• без даты и маршрута")
     return "\n".join(lines)
 
 
@@ -175,9 +199,9 @@ def _has_text(upload: Upload, item: Item) -> bool:
 
 def compose(upload: Upload, item: Item, *, crashed: bool = False, tz_name: str | None = None) -> str:
     """Текст досылки по тому, чем распознавание закончилось."""
-    props = item.properties or {}
-    if item.material_type == "ticket" and props.get("upload_id") == str(upload.id):
-        return _ticket_text(item)
+    tickets = _tickets_of_upload(item, upload.id) if item.material_type == "ticket" else []
+    if tickets:
+        return _ticket_text(item, tickets)
     if crashed or upload.transcription_status == "failed":
         return _FAILED_TEXT
     # Не только «done»: картинка, принятая за билет, из которой билет не

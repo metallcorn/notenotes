@@ -757,7 +757,10 @@ const TICKET_LABELS: Record<string, string> = {
 };
 
 function formatTicketDateTime(value: string): string {
-  const d = new Date(value);
+  // Время билета — местное для места отправления; смещение («+04:00»)
+  // убираем, чтобы показать часы как на билете, а не в поясе браузера
+  // (так же в TicketAttachmentCard.tsx, wallClock).
+  const d = new Date(value.replace(/[+-]\d{2}:\d{2}$/, ""));
   if (Number.isNaN(d.getTime())) return value;
   return d.toLocaleString(dateLocale, { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 }

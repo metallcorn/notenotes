@@ -77,7 +77,7 @@ async def test_pdf_ticket_gets_card_title_and_trip_reminder(monkeypatch):
 
     monkeypatch.setattr(tickets, "_extract", fake_extract)
     monkeypatch.setattr(tickets, "_now", lambda: datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc))
-    monkeypatch.setattr(tickets, "_decode_code", lambda upload_id, *, pdf=False: "AZTEC-PAYLOAD" if pdf else None)
+    monkeypatch.setattr(tickets, "_decode_codes", lambda upload_id, *, pdf=False: ["AZTEC-PAYLOAD"] if pdf else [])
     try:
         await tickets._process(upload_id)
 
