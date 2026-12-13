@@ -62,8 +62,13 @@ async def test_линия_по_датам_с_сериями_пишет_id_сто
     ids = _column_ids(table.properties)
     assert note.content.startswith("Результаты за год\n\n<div data-chart ")
     assert note.content.rstrip().endswith("></div>")
+    # Идентификаторы случайные, и «140» в них иногда попадается — тест
+    # падал раз в несколько сотен прогонов. Сверяем то, что кроме них.
+    without_ids = note.content
+    for known in (table_id, *ids.values()):
+        without_ids = without_ids.replace(str(known), "")
     for value in ("140", "137", "Гемоглобин"):
-        assert value not in note.content, "данные остаются в таблице, в заметке только ссылка"
+        assert value not in without_ids, "данные остаются в таблице, в заметке только ссылка"
     spec, = charts.find_charts(note.content)
     assert spec == {
         "table_id": table_id, "kind": "line", "x": ids["Дата"], "y": [ids["Значение"]],
