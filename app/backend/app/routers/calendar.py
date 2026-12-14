@@ -25,6 +25,13 @@ def _ics_date(value: str, all_day: bool) -> str:
     if all_day:
         return value.replace("-", "")
     dt = datetime.fromisoformat(value)
+    # Время со смещением (билет: вылет по часам города вылета, прилёт — по
+    # часам города прилёта) — в UTC с «Z». Без этого смещение терялось, и
+    # календарь читал «09:10» как время телефона: рейс из другого пояса
+    # вставал со сдвигом на разницу поясов. Время без смещения остаётся
+    # «плавающим» — его календарь понимает как местное, так и задумано.
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return dt.strftime("%Y%m%dT%H%M%S")
 
 

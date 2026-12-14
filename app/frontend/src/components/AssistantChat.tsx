@@ -61,6 +61,7 @@ import PromptDialog from "./PromptDialog";
 import Spinner from "./Spinner";
 import DeliveryCard, { type DeliveryData } from "./DeliveryCard";
 import { dateLocale } from "../i18n";
+import { wallClock, zoneLabel, zonesWorthShowing } from "../lib/ticketTime";
 
 // Живой ASR-стрим (Palabra) поверх WebSocket /api/voice/asr-stream: браузер
 // шлёт сырые PCM s16le-фреймы, сервер ретранслирует их в Palabra и гоняет
@@ -757,12 +758,13 @@ const TICKET_LABELS: Record<string, string> = {
 };
 
 function formatTicketDateTime(value: string): string {
-  // Время билета — местное для места отправления; смещение («+04:00»)
-  // убираем, чтобы показать часы как на билете, а не в поясе браузера
-  // (так же в TicketAttachmentCard.tsx, wallClock).
-  const d = new Date(value.replace(/[+-]\d{2}:\d{2}$/, ""));
+  // Время билета — местное для места отправления: показываем часы как на
+  // билете, а не в поясе браузера, и подписываем пояс, если он не наш
+  // (lib/ticketTime.ts — общее с TicketAttachmentCard.tsx).
+  const d = new Date(wallClock(value));
   if (Number.isNaN(d.getTime())) return value;
-  return d.toLocaleString(dateLocale, { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  const text = d.toLocaleString(dateLocale, { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  return zonesWorthShowing(value, null) ? `${text} (${zoneLabel(value)})` : text;
 }
 
 interface TicketResult {

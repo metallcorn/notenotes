@@ -22,7 +22,9 @@ import {
 import type { TicketAttachmentData } from "../extensions/TicketAttachment";
 import { useCreateReminder, useReprocessUpload } from "../api/hooks";
 import { ExpandedTextPanel } from "./RecognizedTextView";
-import { dateLocale } from "../i18n";
+import { dateLocale, t } from "../i18n";
+import { humanMinutes } from "../lib/routineFormat";
+import { travelMinutes, wallClock, zoneLabel, zonesWorthShowing } from "../lib/ticketTime";
 
 const UPLOAD_ID_RE = /\/api\/uploads\/([0-9a-f-]{36})/i;
 
@@ -51,15 +53,6 @@ const TICKET_LABELS: Record<string, string> = {
   event: "Билет на мероприятие",
   other: "Билет",
 };
-
-// Время на билете — местное для места отправления: рейс из другой страны
-// хранится со своим смещением («06:45+04:00»), и показывать надо те же
-// 06:45, что напечатаны на билете, а не пересчёт в пояс браузера.
-// Напоминание и календарь считаются от настоящего момента — им смещение
-// нужно, поэтому убираем его только для показа.
-function wallClock(value: string): string {
-  return value.replace(/[+-]\d{2}:\d{2}$/, "");
-}
 
 function formatDateTime(value: string): string {
   const d = new Date(value);
@@ -240,6 +233,25 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
     await reprocess.mutateAsync(uploadId);
   }
 
+  // Часы на карточке — как на билете: вылет по времени города вылета,
+  // прилёт — по времени города прилёта. Без подписи «21:30 → 23:55» через
+  // пояс читается как перелёт на 2:25, а чужое «09:10» — как своё,
+  // поэтому там, где пояса расходятся (между собой или с поясом
+  // смотрящего), подписываем пояс, а между — время в пути.
+  const showZones = !!datetimeStart && zonesWorthShowing(datetimeStart, datetimeEnd || null);
+  const startZone = showZones && datetimeStart ? zoneLabel(datetimeStart) : null;
+  const travel = datetimeStart && datetimeEnd ? travelMinutes(datetimeStart, datetimeEnd) : null;
+  const endNote = (() => {
+    if (!datetimeStart || !datetimeEnd) return null;
+    // Прилёт на другой день по местным часам — дата рядом со временем,
+    // иначе «22:40 → 03:15» не говорит, какого числа встречать.
+    const otherDay = wallClock(datetimeEnd).slice(0, 10) !== wallClock(datetimeStart).slice(0, 10);
+    const day = otherDay
+      ? new Date(wallClock(datetimeEnd)).toLocaleDateString(dateLocale, { day: "numeric", month: "short" }).replace(".", "")
+      : null;
+    return [day, showZones ? zoneLabel(datetimeEnd) : null].filter(Boolean).join(" · ") || null;
+  })();
+
   const googleCalendarUrl = (() => {
     if (!datetimeStart) return null;
     // Время со смещением — в UTC с «Z»: «+04:00» после вычистки двоеточий
@@ -337,17 +349,34 @@ export default function TicketAttachmentCard({ node, editor, getPos }: NodeViewP
                   {new Date(wallClock(datetimeStart)).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit" })}
                 </div>
               )}
+              {startZone && (
+                <div data-testid="ticket-zone-from" title={t("ticket.localTimeHint")} className="mt-0.5 text-[11px] font-bold text-nav-muted/70">
+                  {startZone}
+                </div>
+              )}
             </div>
             {locationTo && (
               <>
-                <svg width="56" height="20" viewBox="0 0 64 20" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0 text-lime" aria-hidden="true">
-                  <path d="M2 10h56M50 4l8 6-8 6" />
-                </svg>
+                <div className="flex shrink-0 flex-col items-center">
+                  <svg width="56" height="20" viewBox="0 0 64 20" fill="none" stroke="currentColor" strokeWidth="2" className="text-lime" aria-hidden="true">
+                    <path d="M2 10h56M50 4l8 6-8 6" />
+                  </svg>
+                  {travel !== null && (
+                    <div data-testid="ticket-travel" title={t("ticket.travelTime")} className="mt-1 whitespace-nowrap text-[11px] font-bold text-nav-muted/70">
+                      {humanMinutes(travel, dateLocale)}
+                    </div>
+                  )}
+                </div>
                 <div className="min-w-0 flex-1 text-right">
                   <div className="truncate text-[26px] font-extrabold leading-none tracking-tight">{locationTo}</div>
                   {datetimeEnd && (
                     <div className="mt-1 text-[13px] font-bold text-nav-muted">
                       {new Date(wallClock(datetimeEnd)).toLocaleTimeString(dateLocale, { hour: "2-digit", minute: "2-digit" })}
+                    </div>
+                  )}
+                  {endNote && (
+                    <div data-testid="ticket-zone-to" title={t("ticket.localTimeHint")} className="mt-0.5 text-[11px] font-bold text-nav-muted/70">
+                      {endNote}
                     </div>
                   )}
                 </div>

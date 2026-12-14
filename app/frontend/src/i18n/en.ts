@@ -358,4 +358,6 @@ export const en: Record<MessageKey, string> = {
   "public.password": "Password",
   "public.open": "Open",
   "public.untitled": "Untitled",
+  "ticket.localTimeHint": "Local time: departure on the departure city's clock, arrival on the arrival city's clock",
+  "ticket.travelTime": "Travel time",
 };

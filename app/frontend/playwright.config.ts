@@ -38,7 +38,7 @@ export default defineConfig({
       // Узкий Android (360px) — самый тесный из реальных экранов семьи;
       // что влезло сюда, влезет и в iPhone.
       name: "mobile",
-      testMatch: /(mobile|content-zoom|reader)\.spec\.ts/,
+      testMatch: /(mobile|content-zoom|reader|ticket-zones)\.spec\.ts/,
       use: {
         ...devices["Pixel 7"],
         viewport: { width: 360, height: 780 },
@@ -49,7 +49,7 @@ export default defineConfig({
     {
       // Safari на iPhone — другой движок со своими правилами прокрутки.
       name: "mobile-webkit",
-      testMatch: /(mobile|content-zoom|reader)\.spec\.ts/,
+      testMatch: /(mobile|content-zoom|reader|ticket-zones)\.spec\.ts/,
       use: { ...devices["iPhone 13"], storageState: "e2e/.auth/user.json" },
       dependencies: ["setup"],
     },

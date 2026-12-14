@@ -359,6 +359,8 @@ export const ru = {
   "public.password": "Пароль",
   "public.open": "Открыть",
   "public.untitled": "Без названия",
+  "ticket.localTimeHint": "Время местное: отправление — по часам города отправления, прибытие — по часам города прибытия",
+  "ticket.travelTime": "Время в пути",
 } as const;
 
 export type MessageKey = keyof typeof ru;

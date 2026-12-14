@@ -542,3 +542,35 @@ def test_досылка_в_telegram_называет_каждый_рейс():
         "• 08.12.2026, 17:05 · Poznań → Monachium\n"
         "• 08.12.2026, 21:30 · Monachium → Lizbona"
     )
+
+
+def test_досылка_в_telegram_подписывает_чужой_пояс():
+    """Время в досылке — как на билете, по месту отправления. Рейс из
+    другого пояса без подписи читается как домашнее время; домашний рейс
+    подписи не получает — она была бы шумом в каждой досылке."""
+    upload_id = uuid.uuid4()
+    listed = [tickets._build_properties(upload_id, tickets._with_local_times(t), None) for t in FLIGHTS[1:3]]
+    item = Item(title="Перелёт", material_type="ticket", content="",
+                properties=tickets._merge_properties({}, upload_id, listed, "Europe/Warsaw"))
+    upload = Upload(id=upload_id, filename="tickets.pdf", content_type="application/pdf", transcription_status="done")
+    assert telegram_followup.compose(upload, item, tz_name="Europe/Warsaw") == (
+        "🎫 Билеты (2): «Перелёт»\n"
+        "• 08.12.2026, 21:30 · Monachium → Lizbona\n"
+        "• 12.12.2026, 07:10 (UTC) · Lizbona → Monachium"
+    )
+    # Тот же файл у человека, живущего в поясе Лиссабона: подпись нужна
+    # уже другому рейсу.
+    assert telegram_followup.compose(upload, item, tz_name="Europe/Lisbon") == (
+        "🎫 Билеты (2): «Перелёт»\n"
+        "• 08.12.2026, 21:30 (UTC+1) · Monachium → Lizbona\n"
+        "• 12.12.2026, 07:10 · Lizbona → Monachium"
+    )
+
+
+def test_подпись_пояса_в_досылке():
+    from datetime import datetime as dt
+
+    assert telegram_followup._zone_label(dt.fromisoformat("2026-12-08T09:10:00+05:00")) == "UTC+5"
+    assert telegram_followup._zone_label(dt.fromisoformat("2026-12-08T09:10:00-03:30")) == "UTC−3:30"
+    assert telegram_followup._ticket_when("2026-12-08") == "08.12.2026"
+    assert telegram_followup._ticket_when("2026-12-08T09:10:00") == "08.12.2026, 09:10"

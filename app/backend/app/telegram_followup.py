@@ -125,15 +125,31 @@ def snippet(text: str) -> str:
     return f"{result}…" if cut else result
 
 
-def _ticket_when(raw: object) -> str:
-    """Дата и время как на билете — по месту отправления, без пересчёта."""
+def _zone_label(at: datetime) -> str:
+    """«UTC+5», «UTC−3:30» — пояс словами не называем: в билете хранится
+    только смещение, а город и так стоит в маршруте."""
+    minutes = int(at.utcoffset().total_seconds() // 60)
+    if not minutes:
+        return "UTC"
+    hours, rest = divmod(abs(minutes), 60)
+    return f"UTC{'−' if minutes < 0 else '+'}{hours}{f':{rest:02d}' if rest else ''}"
+
+
+def _ticket_when(raw: object, tz_name: str | None = None) -> str:
+    """Дата и время как на билете — по месту отправления, без пересчёта.
+    Если это не пояс человека, пояс подписан: «09:10» из другой страны
+    без подписи читается как своё время."""
     text = str(raw).strip()
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return text
     date_only = "T" not in text and " " not in text
-    return parsed.strftime("%d.%m.%Y" if date_only else "%d.%m.%Y, %H:%M")
+    shown = parsed.strftime("%d.%m.%Y" if date_only else "%d.%m.%Y, %H:%M")
+    if date_only or parsed.utcoffset() is None:
+        return shown
+    home = parsed.astimezone(resolve_timezone(tz_name))
+    return shown if home.utcoffset() == parsed.utcoffset() else f"{shown} ({_zone_label(parsed)})"
 
 
 def _tickets_of_upload(item: Item, upload_id: uuid.UUID) -> list[dict]:
@@ -151,7 +167,7 @@ def _code_hint(tickets: list[dict]) -> list[str]:
     return ["Код считан — откройте и нажмите «Предъявить билет»."]
 
 
-def _ticket_text(item: Item, tickets: list[dict]) -> str:
+def _ticket_text(item: Item, tickets: list[dict], tz_name: str | None = None) -> str:
     from app.tickets import _TICKET_LABELS  # отложенно: tickets импортирует этот модуль
 
     title = (item.title or "").strip() or "Без названия"
@@ -160,7 +176,7 @@ def _ticket_text(item: Item, tickets: list[dict]) -> str:
         label = _TICKET_LABELS.get(ticket.get("ticket_type") or "other", _TICKET_LABELS["other"])
         lines = [f"🎫 {label}: «{title}»"]
         if ticket.get("datetime_start"):
-            lines.append(_ticket_when(ticket["datetime_start"]))
+            lines.append(_ticket_when(ticket["datetime_start"], tz_name))
         route = " → ".join(p for p in (ticket.get("location_from"), ticket.get("location_to")) if p)
         if route:
             lines.append(route)
@@ -170,7 +186,7 @@ def _ticket_text(item: Item, tickets: list[dict]) -> str:
     lines = [f"🎫 Билеты ({len(tickets)}): «{title}»"]
     for ticket in tickets:
         route = " → ".join(p for p in (ticket.get("location_from"), ticket.get("location_to")) if p)
-        when = _ticket_when(ticket["datetime_start"]) if ticket.get("datetime_start") else ""
+        when = _ticket_when(ticket["datetime_start"], tz_name) if ticket.get("datetime_start") else ""
         line = " · ".join(p for p in (when, route) if p)
         lines.append(f"• {line}" if line else "• без даты и маршрута")
     return "\n".join(lines + _code_hint(tickets))
@@ -210,7 +226,7 @@ def compose(upload: Upload, item: Item, *, crashed: bool = False, tz_name: str |
     """Текст досылки по тому, чем распознавание закончилось."""
     tickets = _tickets_of_upload(item, upload.id) if item.material_type == "ticket" else []
     if tickets:
-        return _ticket_text(item, tickets)
+        return _ticket_text(item, tickets, tz_name)
     if crashed or upload.transcription_status == "failed":
         return _FAILED_TEXT
     # Не только «done»: картинка, принятая за билет, из которой билет не
