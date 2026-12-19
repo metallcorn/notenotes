@@ -1072,6 +1072,82 @@ def test_budget_counts_five_real_searches():
     assert short_circuit is not None and "error" in short_circuit
 
 
+def test_two_queries_in_one_call_are_one_search_for_the_repeat_guard():
+    """Пара запросов — один ключ: повтор той же пары отдаётся из кэша хода."""
+    from app.routers.dialogs import _plan_web_search
+
+    seen: dict = {}
+    args = {"query": "концерт Zielony Ptak", "query_local": "koncert Zielony Ptak"}
+    key, short_circuit = _plan_web_search(args, 0, 5, seen)
+    assert short_circuit is None
+    seen[key] = {"results": []}
+
+    _, short_circuit = _plan_web_search({**args, "query": "КОНЦЕРТ Zielony Ptak "}, 2, 5, seen)
+    assert short_circuit is not None and "note" in short_circuit
+    # Другой местный запрос — другой поиск.
+    _, short_circuit = _plan_web_search({**args, "query_local": "Zielony Ptak bilety"}, 2, 5, seen)
+    assert short_circuit is None
+
+
+def test_first_search_of_a_dialog_is_never_advanced():
+    """advanced — только повторным поиском: это двойная цена обращения.
+
+    Замер 19.12: с обязательным query_local модель просила advanced первым
+    же вызовом, три раза из трёх, — четыре кредита вместо одного.
+    """
+    from app.routers.dialogs import _settle_search_arguments
+
+    asked = {"query": "a", "query_local": "b", "depth": "advanced"}
+    assert _settle_search_arguments(asked, 0, 5, searched_before=False)["depth"] == "basic"
+    # Уже искали (в этом ходе или раньше в разговоре — «Поискать глубже»).
+    assert _settle_search_arguments(asked, 2, 5, searched_before=True)["depth"] == "advanced"
+    # Исходные аргументы вызова не портятся: они же уходят в историю.
+    assert asked["depth"] == "advanced"
+
+
+def test_search_budget_counts_requests_not_calls():
+    """Лимит хода — обращения к Tavily (ТЗ §10b), а в вызове их до двух.
+
+    Повторяет арифметику цикла хода: сколько бы модель ни звала поиск
+    парами, в Tavily за ход уходит не больше пяти запросов.
+    """
+    from app.routers.dialogs import _plan_web_search, _settle_search_arguments
+    from app.tools.web_search import planned_queries
+
+    made, sent = 0, []
+    for n in range(6):
+        asked = {"query": f"запрос {n}", "query_local": f"zapytanie {n}"}
+        args = _settle_search_arguments(asked, made, 5, searched_before=n > 0)
+        _, short_circuit = _plan_web_search(args, made, 5, {})
+        if short_circuit is not None:
+            continue
+        made += len(planned_queries(args))
+        sent.append(planned_queries(args))
+
+    assert made == 5
+    # Третьему вызову осталось одно обращение — ушёл только основной запрос.
+    assert sent == [
+        ["запрос 0", "zapytanie 0"], ["запрос 1", "zapytanie 1"], ["запрос 2"],
+    ]
+
+
+def test_note_chat_context_carries_attachment_text():
+    from types import SimpleNamespace
+
+    from app.routers.dialogs import _build_note_context
+
+    note = SimpleNamespace(id=uuid.uuid4(), title="Концерт", content="карточка: Zielony Ptak, 19:00")
+    with_files = _build_note_context(note, "", "[Файл «afisza.jpg»]\nGra: Anna Nowak Trio. Bilety 25 PLN")
+    assert "карточка: Zielony Ptak, 19:00" in with_files
+    assert "Anna Nowak Trio" in with_files and "Распознанный текст вложений" in with_files
+    # Пересказ заметки вместо найденного — то, на что жаловались.
+    assert "пересказ самой заметки — не находка" in with_files
+
+    without = _build_note_context(note, "выделенное", "")
+    assert "Распознанный текст вложений" not in without
+    assert "«выделенное»" in without
+
+
 def test_json_content_blocks_are_unwrapped_into_text_and_buttons():
     """Ответ, написанный JSON-массивом блоков, доходит текстом, а не разметкой.
 
@@ -1137,20 +1213,23 @@ def test_local_language_rule_covers_procedures_not_only_places():
     предлагать нотариуса даже после поправки пользователя.
     """
     from app.routers.dialogs import TOOL_PROMPT_FRAGMENTS
+    from app.tools.web_search import DEFINITION
+
+    # 19.12: правило стояло в промпте три месяца и на замере не выполнялось
+    # (запрос собирался из русского названия). Теперь это обязательное поле
+    # вызова — его модель заполняет 9 раз из 9. В промпте осталась причина,
+    # одним абзацем; перечня тем нет ни там, ни в описании поля.
+    local = DEFINITION.parameters["properties"]["query_local"]["description"]
+    assert "query_local" in DEFINITION.parameters["required"]
+    # Страна — та, где живёт пользователь, а не только названная в вопросе.
+    assert "где живёт пользователь" in local
+    # Дело в названиях, а не в объёме выдачи.
+    assert "tłumacz przysięgły" in local
+    # И граница: поле можно оставить пустым, правило не безусловное.
+    assert "Пустая строка" in local
 
     rule = TOOL_PROMPT_FRAGMENTS["web_search"]
-    # Правило по умолчанию для ЛЮБОГО поиска — не перечень тем. Первая
-    # починка была написана перечнем («процедура, документ, госуслуга...»)
-    # и повторяла ту же ошибку в меньшем масштабе: новая тема — снова
-    # дописывать слово. Перечня здесь быть не должно.
-    assert "ЛЮБОГО" in rule
-    assert "ПО УМОЛЧАНИЮ" in rule
-    # Страна — из памяти о пользователе, а не из вопроса.
-    assert "в памяти" in rule
-    # Причина, а не только предписание: дело в названиях, не в объёме выдачи.
-    assert "НАЗВАНИЯ" in rule
-    # И граница: правило не должно быть безусловным.
-    assert "Исключения" in rule
+    assert "query_local" in rule and "в памяти" in rule
 
 
 def test_transient_nudges_are_off():

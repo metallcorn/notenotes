@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import realtime
+from app.attachment_text import attachment_texts
 from app.core.config import get_settings
 from app.db import get_db
 from app.expiry_check import find_expired_claims
@@ -26,6 +27,7 @@ from app.models import AssistantMemory, Folder, Item, Space, SpaceMember, User
 from app.routers.items import create_item_row
 from app.schemas.dialog import DialogCompactCreate, DialogCreate, DialogOut, DialogSummaryOut, MessageCreate
 from app.tools.registry import ToolContext, dispatch, get_tool_definitions
+from app.tools.web_search import planned_queries
 from app.user_timezone import now_in_default_timezone, now_local_date
 
 router = APIRouter(prefix="/api/dialogs", tags=["dialogs"])
@@ -534,18 +536,10 @@ TOOL_PROMPT_FRAGMENTS: dict[str, str] = {
         "web_search по этому названию напрямую, это вопрос про реальный "
         "мир, а не про базу заметок пользователя. Используй его экономно "
         "— только если ответа точно нет в базе пользователя.\n\n"
-        "ПО УМОЛЧАНИЮ один из запросов делай на языке страны, где живёт "
-        "пользователь (она в памяти о нём). Это правило для ЛЮБОГО "
-        "поиска, а не для особых тем: почти всё, о чём спрашивают, в "
-        "каждой стране своё. За один вызов можно запросить несколько "
-        "web_search сразу, так что это не стоит лишнего хода.\n\n"
-        "Дело не в объёме выдачи, а в НАЗВАНИЯХ. Перевод вопроса на "
-        "русский часто описывает то, чего в этой стране нет вовсе: "
-        "«нотариальный перевод» в Польше — это tłumacz przysięgły, и "
-        "нотариус ни при чём; поиск по русской формулировке уводит в "
-        "другую страну и в другую процедуру.\n\n"
-        "Исключения ровно два: вопрос явно про другую страну (тогда её "
-        "язык) или предмет от страны не зависит вовсе.\n\n"
+        "query_local — тот же запрос на языке страны, о которой вопрос (по "
+        "умолчанию — страны, где живёт пользователь, она в памяти о нём): "
+        "почти всё, о чём спрашивают, в каждой стране своё и называется "
+        "по-своему. Оба запроса уходят одним вызовом.\n\n"
         "Используй только то, что БУКВАЛЬНО есть в content результата — не "
         "досочиняй. Если нужна ссылка на место — бери url прямо из "
         "результата поиска как есть, не переделывая. Не связывай "
@@ -1383,8 +1377,10 @@ def _plan_web_search(
     Вынесено из _run_dialog_turn_locked отдельной функцией ради
     тестируемости: внутри цикла хода это место не достать.
     """
+    # Оба запроса вызова — один ключ: «тот же вопрос» это та же пара. С одним
+    # запросом ключ прежний.
     key = (
-        str(arguments.get("query", "") or "").strip().lower(),
+        " | ".join(q.lower() for q in planned_queries(arguments)),
         str(arguments.get("depth", "basic") or "basic").strip().lower(),
     )
     if key in seen:
@@ -1392,6 +1388,30 @@ def _plan_web_search(
     if calls_made >= max_calls:
         return key, {"error": _SEARCH_BUDGET_ERROR}
     return key, None
+
+
+def _settle_search_arguments(arguments: dict, calls_made: int, max_calls: int, searched_before: bool) -> dict:
+    """Аргументы web_search, с которыми поиск реально пойдёт в Tavily.
+
+    Два решения, которые нельзя оставлять модели, потому что оба — деньги
+    из месячной тысячи обращений:
+
+    depth=advanced — только повторным поиском. Так написано и в описании
+    инструмента, но замер 19.12 показал, что с появлением query_local
+    модель стала просить advanced первым же вызовом, три раза из трёх:
+    два запроса по двойной цене вместо одного по обычной. Первый поиск в
+    разговоре идёт basic; не хватило — у человека есть «Поискать глубже».
+
+    Запросов в вызове может быть два (query и query_local), а лимит хода
+    считает обращения, а не вызовы. Если на оба места уже нет, остаётся
+    основной.
+    """
+    args = dict(arguments)
+    if str(args.get("depth", "") or "").strip().lower() == "advanced" and not searched_before:
+        args["depth"] = "basic"
+    if 1 <= max_calls - calls_made < len(planned_queries(args)):
+        args["query_local"] = ""
+    return args
 
 
 def _looks_like_unkept_promise(text: str) -> bool:
@@ -1957,6 +1977,88 @@ async def revert_compaction(
 # докстринг test_dialogs.py), а вот построение самого текста контекста —
 # обычная строковая логика, ошибиться в подсчёте бюджета/обрезке легко и
 # незаметно. Тестируется напрямую, без БД и без LLM.
+# Сколько распознанного текста вложений класть в контекст чата из заметки.
+# Афиша, билет, скан на страницу помещаются целиком; длинный PDF — началом,
+# остальное модель дочитает через get_note/get_file.
+_NOTE_FILE_TEXT_CHARS = 3000
+_NOTE_FILES_BUDGET_CHARS = 6000
+
+
+async def _note_files_block(db: AsyncSession, content: str) -> str:
+    """Распознанный текст вложений заметки — для контекста чата из неё.
+
+    С 18.10 этого текста в content нет (app/attachment_text.py): там только
+    тег карточки. Чат из заметки получал content как есть и про афишу или
+    скан знал одни атрибуты карточки — название и дату; состав, цены,
+    условия оставались ему невидимы, и искать в интернете было не по чему.
+    Отдельным блоком, а не подстановкой в content, по той же причине, что в
+    get_note: content — то, что лежит в заметке, текст файла — рядом.
+    """
+    parts: list[str] = []
+    total = 0
+    for t in await attachment_texts(db, content):
+        if total >= _NOTE_FILES_BUDGET_CHARS:
+            parts.append("…остальные вложения — через get_note.")
+            break
+        text = t.text.strip()
+        room = min(_NOTE_FILE_TEXT_CHARS, _NOTE_FILES_BUDGET_CHARS - total)
+        body = text[:room]
+        if len(text) > room:
+            body += "\n…(обрезано, полный текст — через get_note)"
+        label = f"[Файл «{t.filename}»]" if t.filename else "[Вложение]"
+        parts.append(f"{label}\n{body}")
+        total += len(body)
+    return "\n\n".join(parts)
+
+
+def _build_note_context(note: Item, selection: str, files_block: str) -> str:
+    focus_line = (
+        f'\n\nПользователь выделил в заметке именно этот фрагмент перед тем, как открыть '
+        f'этот чат: «{selection}» — фокусируйся на нём, если явно не попросит шире.'
+        if selection
+        else ""
+    )
+    files_section = (
+        "\nРаспознанный текст вложений этой заметки (в содержимом выше его нет — там только "
+        "карточка файла; подробностей здесь обычно больше, чем в карточке):\n\n"
+        f"---\n{files_block}\n---\n"
+        if files_block
+        else ""
+    )
+    return (
+        f"Этот диалог — вспомогательный, открыт прямо из заметки «{note.title}» "
+        f"(id={note.id}), пользователь работает над ней сейчас. Текущее содержимое "
+        f"заметки:\n\n"
+        f"---\n{note.content}\n---\n"
+        f"{files_section}"
+        f"{focus_line}\n\n"
+        "Твоя задача — найти/уточнить информацию по просьбе пользователя (в вебе через "
+        "web_search/read_website, среди других его заметок через search_base/get_note) и "
+        "предложить, чем обогатить эту заметку или как обновить её часть. У тебя НЕТ тулов "
+        "изменения самой заметки (create_note/update_note и т.п.) — это осознанно, не "
+        "пытайся и не извиняйся за это: результат применяет сам пользователь кнопкой "
+        "«Вставить в заметку» под твоим ответом — по клику ВЕСЬ текст твоего ответа "
+        "целиком, как есть, вставляется в заметку. Поэтому: пиши ТОЛЬКО тот текст, "
+        "который нужно вставить, без вступлений вроде «Вот что я нашёл», без "
+        "заключения/резюме в конце, без разделителей (---) и без отдельного "
+        "блока-подсказки вроде «Добавить в заметку: `...`» — сам ответ уже и есть то, "
+        "что добавляется, отдельно оборачивать его во что-то не нужно. Реальная жалоба "
+        "пользователя: обратные кавычки/code fence вокруг предложенного текста "
+        "(`текст`, ```текст```) при вставке ломают форматирование — заметка ждёт "
+        "обычный Markdown (**жирный**, списки и т.п.) БЕЗ обёртки в кавычки/фенс.\n\n"
+        "Вставлять стоит только новое. Просили найти — ответ состоит из найденного, у "
+        "каждого факта из интернета ссылка на страницу, где он написан. Если сверх уже "
+        "записанного в заметке и её вложениях ничего не нашлось — скажи это одной строкой "
+        "и назови, что искал: пересказ самой заметки — не находка.\n\n"
+        "Исключение — create_reminder ТЕБЕ ДОСТУПЕН прямо здесь (ничего не перезаписывает, "
+        "поэтому не под тем же ограничением): если пользователь просит напоминание по теме "
+        "разговора — создавай его с item_id="
+        f'"{note.id}", чтобы клик по уведомлению открывал именно эту заметку. Как и '
+        "всегда для create_reminder — сначала спроси, нужно ли и на какое время, не создавай "
+        "молча."
+    )
+
+
 _FOLDER_CONTEXT_PREVIEW_CHARS = 300
 _FOLDER_CONTEXT_BUDGET_CHARS = 6000
 
@@ -2135,39 +2237,10 @@ async def _run_dialog_turn_locked(
                 scoped_access_ok = False
         if scoped_item is not None and scoped_item.deleted_at is None and scoped_access_ok:
             tool_definitions = [d for d in all_tool_definitions if d.name in _SCOPED_TOOL_NAMES]
-            scoped_selection = str(item.properties.get("scoped_selection") or "").strip()
-            focus_line = (
-                f'\n\nПользователь выделил в заметке именно этот фрагмент перед тем, как открыть '
-                f'этот чат: «{scoped_selection}» — фокусируйся на нём, если явно не попросит шире.'
-                if scoped_selection
-                else ""
-            )
-            scoped_note_context = (
-                f"Этот диалог — вспомогательный, открыт прямо из заметки «{scoped_item.title}» "
-                f"(id={scoped_item.id}), пользователь работает над ней сейчас. Текущее содержимое "
-                f"заметки:\n\n"
-                f"---\n{scoped_item.content}\n---\n"
-                f"{focus_line}\n\n"
-                "Твоя задача — найти/уточнить информацию по просьбе пользователя (в вебе через "
-                "web_search/read_website, среди других его заметок через search_base/get_note) и "
-                "предложить, чем обогатить эту заметку или как обновить её часть. У тебя НЕТ тулов "
-                "изменения самой заметки (create_note/update_note и т.п.) — это осознанно, не "
-                "пытайся и не извиняйся за это: результат применяет сам пользователь кнопкой "
-                "«Вставить в заметку» под твоим ответом — по клику ВЕСЬ текст твоего ответа "
-                "целиком, как есть, вставляется в заметку. Поэтому: пиши ТОЛЬКО тот текст, "
-                "который нужно вставить, без вступлений вроде «Вот что я нашёл», без "
-                "заключения/резюме в конце, без разделителей (---) и без отдельного "
-                "блока-подсказки вроде «Добавить в заметку: `...`» — сам ответ уже и есть то, "
-                "что добавляется, отдельно оборачивать его во что-то не нужно. Реальная жалоба "
-                "пользователя: обратные кавычки/code fence вокруг предложенного текста "
-                "(`текст`, ```текст```) при вставке ломают форматирование — заметка ждёт "
-                "обычный Markdown (**жирный**, списки и т.п.) БЕЗ обёртки в кавычки/фенс.\n\n"
-                "Исключение — create_reminder ТЕБЕ ДОСТУПЕН прямо здесь (ничего не перезаписывает, "
-                "поэтому не под тем же ограничением): если пользователь просит напоминание по теме "
-                "разговора — создавай его с item_id="
-                f'"{scoped_item.id}", чтобы клик по уведомлению открывал именно эту заметку. Как и '
-                "всегда для create_reminder — сначала спроси, нужно ли и на какое время, не создавай "
-                "молча."
+            scoped_note_context = _build_note_context(
+                scoped_item,
+                str(item.properties.get("scoped_selection") or "").strip(),
+                await _note_files_block(db, scoped_item.content or ""),
             )
         else:
             tool_definitions = []
@@ -2213,6 +2286,9 @@ async def _run_dialog_turn_locked(
     ctx = ToolContext(db=db, user_id=user.id, space_id=item.space_id, client_timezone=client_timezone)
     web_search_calls = 0
     max_web_search_calls = settings.web_search_max_calls_per_turn
+    # Искали ли в интернете раньше в этом разговоре — от этого зависит,
+    # можно ли сразу просить depth=advanced (_settle_search_arguments).
+    searched_web_earlier = any(r.get("role") == "tool" and r.get("name") == "web_search" for r in records)
     # Результаты поиска за этот ход по нормализованному запросу — см.
     # _plan_web_search: модель повторяет запрос дословно, когда выдача её
     # не устроила, и каждый повтор стоит платного обращения к Tavily.
@@ -2700,17 +2776,22 @@ async def _run_dialog_turn_locked(
 
         for tc in real_tool_calls:
             if tc.name == "web_search":
+                search_args = _settle_search_arguments(
+                    tc.arguments, web_search_calls, max_web_search_calls,
+                    searched_before=web_search_calls > 0 or searched_web_earlier,
+                )
                 query_key, short_circuit = _plan_web_search(
-                    tc.arguments, web_search_calls, max_web_search_calls, web_search_seen_this_turn
+                    search_args, web_search_calls, max_web_search_calls, web_search_seen_this_turn
                 )
                 if short_circuit is not None:
                     result: dict = short_circuit
                 else:
-                    web_search_calls += 1
+                    # Лимит считает обращения к Tavily, а в вызове их до двух.
+                    web_search_calls += max(1, len(planned_queries(search_args)))
                     used_web_search = True
                     if query_key[1] == "advanced":
                         used_advanced_web_search = True
-                    result = await dispatch(tc.name, ctx, tc.arguments, disabled=disabled_tool_names)
+                    result = await dispatch(tc.name, ctx, search_args, disabled=disabled_tool_names)
                     # Ошибку не запоминаем: следующая попытка может пройти.
                     if not result.get("error"):
                         web_search_seen_this_turn[query_key] = result

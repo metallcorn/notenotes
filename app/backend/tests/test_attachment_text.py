@@ -1,7 +1,7 @@
 """Распознанный текст файлов живёт в загрузке, а не в заметке (18.10).
 
 Почему — app/attachment_text.py. Здесь: что каждый читатель (поиск,
-get_note, публичная страница) видит текст файла, которого в заметке
+get_note, чат из заметки, публичная страница) видит текст файла, которого в заметке
 больше нет; что старый формат с data-text читается по-прежнему; что
 ручная правка не теряет прежний текст; и что разовый перенос
 (app/attachment_text_migration.py) не теряет ни символа.
@@ -108,6 +108,32 @@ async def test_search_finds_ticket_by_everyday_word(base, db_session):
     )
     found = await search_items(db_session, base.user.id, "авиабилет", material_types=("note", "ticket"))
     assert [i.id for i in found] == [ticket.id]
+
+
+async def test_note_chat_sees_file_text(base):
+    """Чат, открытый из заметки, — читатель, которого 18.10 пропустили.
+
+    Он получал content как есть, то есть одну карточку файла: по афише знал
+    название и дату, а состав и цены — нет. Всплыло 19.12 жалобой на
+    бесполезный поиск в интернете: искать было не по чему.
+    """
+    from app.routers.dialogs import _NOTE_FILE_TEXT_CHARS, _note_files_block
+
+    poster = await base.add_file(filename="afisza.jpg", content_type="image/jpeg",
+                                 transcript="Zielony Ptak. Gra: Anna Nowak Trio. Bilety 25 PLN")
+    long_scan = await base.add_file(filename="regulamin.pdf", transcript="я" * (_NOTE_FILE_TEXT_CHARS + 500))
+    note = await base.add_note(
+        f"Концерт\n\n{serialize_document_attachment(f'/api/uploads/{poster.id}', 'afisza.jpg')}"
+        f"\n\n{serialize_document_attachment(f'/api/uploads/{long_scan.id}', 'regulamin.pdf')}"
+    )
+
+    block = await _note_files_block(base.ctx.db, note.content)
+    assert "[Файл «afisza.jpg»]\nZielony Ptak. Gra: Anna Nowak Trio. Bilety 25 PLN" in block
+    # Длинный файл обрезан, и сказано, где взять целиком.
+    assert "я" * _NOTE_FILE_TEXT_CHARS in block and "я" * (_NOTE_FILE_TEXT_CHARS + 1) not in block
+    assert "через get_note" in block
+
+    assert await _note_files_block(base.ctx.db, "заметка без вложений") == ""
 
 
 async def test_get_note_gives_file_text_separately_from_content(base):
