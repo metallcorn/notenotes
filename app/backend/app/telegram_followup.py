@@ -192,11 +192,25 @@ def _ticket_text(item: Item, tickets: list[dict], tz_name: str | None = None) ->
     return "\n".join(lines + _code_hint(tickets))
 
 
-def _events_text(item: Item, tz_name: str | None) -> str:
+def _day_span(first: datetime, last: datetime) -> str:
+    if first.date() == last.date():
+        return first.strftime("%d.%m.%Y")
+    if (first.year, first.month) == (last.year, last.month):
+        return f"{first.strftime('%d')}–{last.strftime('%d.%m.%Y')}"
+    return f"{first.strftime('%d.%m')}–{last.strftime('%d.%m.%Y')}"
+
+
+def events_text(item: Item, tz_name: str | None) -> str:
     """События, которые автотеггер нашёл в заметке, — по часам человека.
-    Полночь по месту значит «дата без времени» (tools/agenda.py)."""
+    Полночь по месту значит «дата без времени» (tools/agenda.py).
+
+    Многодневное событие автотеггер отдаёт по записи на день (так оно и
+    стоит в «Активности» — на каждом своём дне); здесь дни подряд с одним
+    названием идут одной строкой, «14–16.08.2028 — фестиваль»."""
     tz = resolve_timezone(tz_name)
-    lines: list[str] = []
+    # [первый день, последний день, название] для дат без времени; у
+    # события со временем последний день не нужен — None.
+    rows: list[tuple[datetime, datetime | None, str]] = []
     for event in (item.properties or {}).get("detected_events") or []:
         title = str(event.get("title") or "").strip()
         try:
@@ -209,7 +223,21 @@ def _events_text(item: Item, tz_name: str | None) -> str:
             at = at.replace(tzinfo=timezone.utc)
         local = at.astimezone(tz)
         all_day = (local.hour, local.minute, local.second) == (0, 0, 0)
-        lines.append(f"{local.strftime('%d.%m.%Y' if all_day else '%d.%m.%Y, %H:%M')} — {title}")
+        previous = rows[-1] if rows else None
+        if (
+            all_day
+            and previous is not None
+            and previous[1] is not None
+            and previous[2] == title
+            and (local.date() - previous[1].date()).days == 1
+        ):
+            rows[-1] = (previous[0], local, title)
+        else:
+            rows.append((local, local if all_day else None, title))
+    lines = [
+        f"{_day_span(first, last) if last is not None else first.strftime('%d.%m.%Y, %H:%M')} — {title}"
+        for first, last, title in rows
+    ]
     if not lines:
         return ""
     more = len(lines) - _EVENT_LINES
@@ -234,7 +262,7 @@ def compose(upload: Upload, item: Item, *, crashed: bool = False, tz_name: str |
     recognized = snippet(upload.transcript or "")
     if not recognized:
         return _EMPTY_TEXT
-    events = _events_text(item, tz_name) if item.material_type == "note" else ""
+    events = events_text(item, tz_name) if item.material_type == "note" else ""
     return f"🔍 Распознал:\n{recognized}" + (f"\n\n{events}" if events else "")
 
 

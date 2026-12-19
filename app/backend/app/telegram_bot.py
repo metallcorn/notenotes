@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import realtime
-from app import daily_digest, reminder_actions, routines, telegram_followup, telegram_markdown
+from app import daily_digest, link_pages, reminder_actions, routines, telegram_followup, telegram_markdown
 from app.asr.factory import asr_available, get_asr_client
 from app.core.config import get_settings
 from app.db import async_session
@@ -820,7 +820,7 @@ async def _flush_media_group(group_id: str) -> None:
             return
         reply = None
         if saved is not None:
-            reply = await _saved_reply(db, saved, _await_recognition(chat_id, saved, recognizing))
+            reply = await _saved_reply(db, saved, _followup_note(chat_id, saved, recognizing, messages))
 
     if reply is not None:
         await send_message(chat_id, *reply)
@@ -875,7 +875,7 @@ async def _flush_forward_batch(key: str) -> None:
             return
         reply = None
         if saved is not None:
-            reply = await _saved_reply(db, saved, _await_recognition(chat_id, saved, recognizing))
+            reply = await _saved_reply(db, saved, _followup_note(chat_id, saved, recognizing, messages))
 
     if reply is not None:
         await send_message(chat_id, *reply)
@@ -1057,6 +1057,10 @@ async def _handle_forward_batch(
         folder_id=folder_id,
         properties=properties,
     )
+    # Заметка из одной ссылки — страницу по ней прочитают и выпишут
+    # главное (app/link_pages.py). До любого await: см. link_pages.enqueue.
+    if link_pages.sole_link(content):
+        link_pages.enqueue(item.id)
     if folder_created:
         await realtime.notify_space(space_id, "folders")
     for fn, upload_id, message_id in deferred:
@@ -1067,6 +1071,7 @@ async def _handle_forward_batch(
 
 
 _RECOGNIZING_NOTE = "⏳ Распознаю — пришлю, что получилось."
+_READING_PAGE_NOTE = "⏳ Читаю страницу по ссылке — пришлю, что там."
 
 
 def _await_recognition(chat_id: int, item: Item, recognizing: list[tuple[uuid.UUID, int | None]]) -> str:
@@ -1081,6 +1086,22 @@ def _await_recognition(chat_id: int, item: Item, recognizing: list[tuple[uuid.UU
     upload_id, message_id = recognizing[0]
     telegram_followup.expect(upload_id, chat_id, item.id, message_id)
     return _RECOGNIZING_NOTE
+
+
+def _followup_note(
+    chat_id: int, item: Item, recognizing: list[tuple[uuid.UUID, int | None]], messages: list[dict]
+) -> str:
+    """Приписка к «Сохранено» о том, что будет дослано следом: итог
+    распознавания файла либо выписка со страницы, если заметка — одна
+    ссылка (app/link_pages.py). Звать сразу после сохранения, до любого
+    await — как и _await_recognition."""
+    note = _await_recognition(chat_id, item, recognizing)
+    if note:
+        return note
+    link_message = next((m.get("message_id") for m in messages if m.get("text")), None)
+    if link_pages.attach_chat(item.id, chat_id, link_message):
+        return _READING_PAGE_NOTE
+    return ""
 
 
 async def _saved_reply(db: AsyncSession, item: Item, note: str = "") -> tuple[str, dict]:

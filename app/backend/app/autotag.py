@@ -35,6 +35,7 @@ _MAX_SUGGESTIONS = 5
 _MAX_CONTENT_CHARS = 4000
 _MAX_EVENTS = 5
 _MAX_ADDRESSES = 5
+_VAGUE_PRECISIONS = ("month", "year")
 
 
 # Что стоит в очереди и в каком режиме (True — прогон после распознавания
@@ -141,7 +142,10 @@ def _build_prompt(existing_tag_names: list[str], today: str, written: str | None
         )
         +
         'Каждый элемент — {"title": короткое (до 60 символов) описание '
-        'события, "at": дата или дата-время в ISO 8601}. Не включай явно '
+        'события, "at": дата или дата-время в ISO 8601, "precision": '
+        '"day", если в тексте назван день (числом или словами: «завтра», '
+        '«в пятницу»), "month" — если известен только месяц, "year" — '
+        "если только год или время года}. Не включай явно "
         "прошедшие, уже неактуальные даты, если заметка не исторический "
         "архив. Если дат/событий нет — пустой массив.\n\n"
         '3) "addresses": физические адреса (улица/дом, город и т.п. — не '
@@ -163,7 +167,7 @@ def _build_prompt(existing_tag_names: list[str], today: str, written: str | None
         "как есть), а query можно склеить в одну строку. Если адресов нет "
         "— пустой массив.\n\n"
         'Пример: {"tags": ["рецепты"], "events": [{"title": "Встреча с '
-        'врачом", "at": "2026-08-20T10:00:00"}], "addresses": '
+        'врачом", "at": "2026-08-20T10:00:00", "precision": "day"}], "addresses": '
         '[{"text": "ул. Ленина, 15", "query": "Кофейня Пуля, ул. Ленина, '
         '15, Москва"}]}'
     )
@@ -193,6 +197,12 @@ def _parse_events(raw: object, tz_name: str | None = None) -> list[dict]:
         at_raw = entry.get("at")
         title = str(entry.get("title") or "").strip()[:60]
         if not at_raw or not title:
+            continue
+        # День в тексте не назван — модель всё равно обязана отдать дату и
+        # ставит первое число: «концерт осенью» ложился в «Активность»
+        # на 1 сентября. Событие без дня — не событие календаря.
+        # Поля нет вовсе — считаем, что день назван, как до его появления.
+        if str(entry.get("precision") or "day").strip().lower() in _VAGUE_PRECISIONS:
             continue
         try:
             at = datetime.fromisoformat(str(at_raw))
@@ -298,6 +308,13 @@ async def _process(item_id: uuid.UUID, *, after_recognition: bool = False, wait_
         # фото из Telegram в заметке одна ссылка на файл). Вернёмся, когда
         # распознавание закончится, — enqueue_for_upload.
         if wait_for_files and await _files_in_progress(db, item.content or ""):
+            return
+        # Заметка из одной ссылки, страницу по ней ещё читают: по одному
+        # заголовку разбирать рано (так событию досталась дата, которой в
+        # заголовке не было). app/link_pages.py позовёт разбор сам.
+        from app import link_pages  # отложенно: link_pages зовёт этот модуль
+
+        if wait_for_files and link_pages.is_pending(item_id):
             return
         # Журнал объявлений (app/announcements.py) сам ведёт detected_events
         # из своих записей; автотеггер перезаписал бы их целиком.
