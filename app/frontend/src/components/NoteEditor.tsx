@@ -16,7 +16,7 @@ import type { ChangeEvent, CSSProperties, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { AlarmClock, Archive, ArrowRight, ChevronDown, ChevronLeft, Code2, Download, Eye, FileText, Globe, History, Lock, Maximize, MoreVertical, Palette, Pencil, Pin, PinOff, Smile, Sparkles, Tag as TagIcon, Trash2, Users, WifiOff } from "lucide-react";
 import { ApiError } from "../api/client";
-import type { Item } from "../api/types";
+import type { Item, UploadResult } from "../api/types";
 import { dateLocale, t } from "../i18n";
 import { formatRelativeDay } from "../lib/format";
 import { NOTE_COLORS } from "../lib/noteColors";
@@ -93,6 +93,7 @@ import { DataRecognition } from "../extensions/DataRecognition";
 import { DetectedAddressLinks } from "../extensions/DetectedAddressLinks";
 import { ReminderAnchor } from "../extensions/ReminderAnchor";
 import { ImageOcrResult } from "../extensions/ImageOcrResult";
+import { recognitionMarkdown, recognitionNode } from "../lib/recognitionBlock";
 import { SlashCommand } from "../extensions/SlashCommand";
 import { TableEmbed } from "../extensions/TableEmbed";
 import { ChartEmbed, type ChartEmbedAttrs } from "../extensions/ChartEmbed";
@@ -1440,21 +1441,21 @@ export default function NoteEditor({
   // где один может выполниться без другого).
   function insertImageAt(
     pos: number | { from: number; to: number },
-    uploaded: { id: string; url: string },
+    uploaded: { id: string; url: string; recognition: UploadResult["recognition"] },
     sourceFile?: File,
   ) {
     // Плейсхолдер — точная строка, которую backend ищет и заменяет на
     // готовое описание/OCR (app/vision.py, placeholder_text()); должна
-    // совпадать 1:1, тот же приём, что и у видео-расшифровки. В сейфе
-    // OCR никогда не запускается (бэкенд не видит plaintext) — плейсхолдер
-    // никто не заменит, вставлять его там нельзя, застрянет навсегда.
+    // совпадать 1:1, тот же приём, что и у видео-расшифровки. Ставить ли
+    // его — решает lib/recognitionBlock.ts.
     const placeholder = `⏳ Описание изображения ${uploaded.id} обрабатывается…`;
     if (mode !== "raw" && editor) {
       const content: Record<string, unknown>[] = [{ type: "image", attrs: { src: uploaded.url } }];
-      if (!isVaultNote) content.push({ type: "paragraph", content: [{ type: "text", text: placeholder }] });
+      const tail = recognitionNode(uploaded, placeholder, isVaultNote);
+      if (tail) content.push(tail);
       editor.chain().insertContentAt(pos, content, { updateSelection: false }).run();
     } else {
-      setContent((c) => `${c}\n\n![](${uploaded.url})\n\n${isVaultNote ? "" : placeholder + "\n"}`);
+      setContent((c) => `${c}\n\n![](${uploaded.url})\n\n${recognitionMarkdown(uploaded, placeholder, isVaultNote)}`);
     }
     if (isVaultNote && sourceFile) patchLocalPreview("img", uploaded.url, sourceFile);
   }
@@ -1470,6 +1471,7 @@ export default function NoteEditor({
       pdf_ocr_queued: boolean;
       preview_text: string | null;
       size_bytes: number;
+      recognition: UploadResult["recognition"];
     },
     sourceFile?: File,
   ) {
@@ -1482,9 +1484,8 @@ export default function NoteEditor({
     // Плейсхолдер — точная строка, которую backend ищет и заменяет на
     // готовый результат (app/transcription.py, placeholder_text()) —
     // держать в одном месте на фронте не получится, но текст должен
-    // совпадать 1:1, иначе замена не найдёт, куда вписать результат. В
-    // сейфе расшифровка видео не запускается (uploads.py) — как и с
-    // картинкой, плейсхолдер вставлять незачем.
+    // совпадать 1:1, иначе замена не найдёт, куда вписать результат.
+    // Ставить ли его вообще — решает lib/recognitionBlock.ts, как и у картинки.
     //
     // PDF — по-другому: реальная жалоба, что на время распознавания
     // карточка файла целиком подменялась текстовым плейсхолдером,
@@ -1509,7 +1510,8 @@ export default function NoteEditor({
         const content: Record<string, unknown>[] = [
           { type: "video", attrs: { src: uploaded.url, filename: uploaded.filename, size: uploaded.size_bytes || null } },
         ];
-        if (!isVaultNote) content.push({ type: "paragraph", content: [{ type: "text", text: placeholder }] });
+        const tail = recognitionNode(uploaded, placeholder, isVaultNote);
+        if (tail) content.push(tail);
         editor.chain().insertContentAt(pos, content, { updateSelection: false }).run();
         if (isVaultNote && sourceFile) patchLocalPreview("video", uploaded.url, sourceFile);
       } else if (isAudio) {
@@ -1543,7 +1545,7 @@ export default function NoteEditor({
       const sizeAttr = uploaded.size_bytes ? ` data-size="${uploaded.size_bytes}"` : "";
       setContent(
         (c) =>
-          `${c}\n\n<video src="${uploaded.url}" controls preload="metadata" style="max-width: 100%; max-height: 70vh;"${sizeAttr}></video>\n\n${isVaultNote ? "" : placeholder + "\n"}`,
+          `${c}\n\n<video src="${uploaded.url}" controls preload="metadata" style="max-width: 100%; max-height: 70vh;"${sizeAttr}></video>\n\n${recognitionMarkdown(uploaded, placeholder, isVaultNote)}`,
       );
     } else if (isAudio) {
       setContent(

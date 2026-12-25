@@ -168,6 +168,24 @@ def strip_inline_text(content: str) -> str:
     return BLOCK_RE.sub(lambda m: DATA_TEXT_RE.sub("", m.group(0)), content)
 
 
+def recognition_state(status: str | None, transcript: str | None) -> str | None:
+    """Что с распознаванием файла СЕЙЧАС — для того, кто ставит его в заметку.
+
+    "waiting" — в очереди или идёт: рядом с файлом нужен плейсхолдер,
+    обработчик заменит его результатом. "done" — текст уже есть: нужна
+    готовая карточка, плейсхолдер никто не заменит. None — распознавания
+    нет и не будет (выключено, не тот тип, кончилось ничем).
+
+    Принимает поля, а не саму загрузку: один из вызывающих читает их до
+    отката транзакции, после которого объект трогать нельзя.
+    """
+    if status in ("pending", "processing"):
+        return "waiting"
+    if status == "done" and (transcript or "").strip():
+        return "done"
+    return None
+
+
 def remember_extracted_text(upload: Upload, text: str | None) -> None:
     """Текст, извлечённый при приёме файла (текстовый слой PDF при
     выключенной автообработке, содержимое docx/xlsx/pptx/txt), — в

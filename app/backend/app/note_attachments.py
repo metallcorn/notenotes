@@ -16,12 +16,10 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import collab, realtime, transcription, vision
+from app.attachment_text import recognition_state
 from app.embeddings import INDEXABLE_TYPES, enqueue_embedding
 from app.models import Item, ItemVersion, Upload
 from app.pdf_processing import serialize_document_attachment
-
-_WAITING = ("pending", "processing")
-
 
 def _attr(value: str) -> str:
     return value.replace("&", "&amp;").replace('"', "&quot;").replace("\n", " ")
@@ -33,8 +31,9 @@ def attachment_block(upload: Upload) -> str:
     заметки, и тогда плейсхолдер «обрабатывается…» уже никто не заменит."""
     url = f"/api/uploads/{upload.id}"
     content_type = upload.content_type or ""
-    waiting = upload.transcription_status in _WAITING
-    recognized = upload.transcription_status == "done" and bool((upload.transcript or "").strip())
+    state = recognition_state(upload.transcription_status, upload.transcript)
+    waiting = state == "waiting"
+    recognized = state == "done"
     card = vision.serialize_image_ocr_result(upload.id, content_type)
 
     if content_type.startswith("image/"):

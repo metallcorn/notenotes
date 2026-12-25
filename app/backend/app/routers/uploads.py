@@ -13,7 +13,7 @@ from app.core.config import get_settings
 from app.db import get_db
 from app.deps import ensure_space_access, get_current_user, is_vault_space
 from app import autotag, realtime
-from app.attachment_text import remember_extracted_text, set_transcript
+from app.attachment_text import recognition_state, remember_extracted_text, set_transcript
 from app.embeddings import reindex_items_with_upload
 from app.models import Upload, User
 from app.schemas.upload import UploadOut
@@ -310,6 +310,7 @@ async def create_upload(
         # атрибуту попыталось бы сходить в БД — а это синхронный доступ в
         # асинхронном коде, то есть MissingGreenlet. Поймано тестом.
         existing_text = (twin.transcript or "") or None
+        twin_state = recognition_state(twin.transcription_status, twin.transcript)
         payload = UploadOut(
             id=twin.id,
             url=f"/api/uploads/{twin.id}",
@@ -319,11 +320,14 @@ async def create_upload(
             # незачем: это и деньги провайдера, и очередь на 4 ГБ VPS, и
             # риск перезаписать распознанное пустотой.
             pdf_text=existing_text if twin.content_type == "application/pdf" else None,
-            pdf_ocr_queued=False,
+            # Близнец ещё распознаётся — карточка в новой заметке ждёт
+            # вместе с ним: обработчик меняет её во всех заметках сразу.
+            pdf_ocr_queued=twin.content_type == "application/pdf" and twin_state == "waiting",
             preview_text=existing_text if twin.content_type != "application/pdf" else None,
             has_thumbnail=_thumbnail_path(twin.id).is_file(),
             size_bytes=twin.size_bytes
             or (_upload_path(twin.id).stat().st_size if _upload_path(twin.id).is_file() else 0),
+            recognition=twin_state,
         )
         twin_id = twin.id
         dest.unlink(missing_ok=True)
@@ -384,6 +388,7 @@ async def create_upload(
     # загрузке (app/attachment_text.py). pdf_text/preview_text по-прежнему
     # отдаются клиенту: чат ассистента кладёт их в контекст сообщения.
     remember_extracted_text(upload, pdf_text or preview_text)
+    recognition = recognition_state(upload.transcription_status, None)
 
     await db.commit()
 
@@ -404,6 +409,7 @@ async def create_upload(
         preview_text=preview_text,
         has_thumbnail=has_thumbnail,
         size_bytes=total,
+        recognition=recognition,
     )
 
 

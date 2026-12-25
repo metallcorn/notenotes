@@ -1,4 +1,5 @@
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -30,3 +31,9 @@ class UploadOut(BaseModel):
     # его полной загрузки, а тут он уже точно известен (посчитан во время
     # стриминга на диск, см. `total` в create_upload).
     size_bytes: int = 0
+    # Что с распознаванием на момент ответа (attachment_text.recognition_state):
+    # "waiting" — редактор ставит рядом плейсхолдер, "done" — сразу готовую
+    # карточку, None — ничего. Раньше редактор ставил плейсхолдер всегда, и
+    # у файла, который уже был в спейсе и давно распознан (или у которого
+    # распознавание выключено), надпись «обрабатывается…» оставалась навсегда.
+    recognition: Literal["waiting", "done"] | None = None

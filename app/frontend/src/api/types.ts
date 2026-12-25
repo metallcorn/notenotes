@@ -237,6 +237,10 @@ export interface UploadResult {
   preview_text: string | null;
   has_thumbnail: boolean;
   size_bytes: number;
+  // Что с распознаванием на момент ответа: "waiting" — идёт, рядом с файлом
+  // нужен плейсхолдер; "done" — текст уже есть (файл был в спейсе раньше),
+  // нужна готовая карточка; null — распознавания нет и не будет.
+  recognition: "waiting" | "done" | null;
 }
 
 // Виджет «Проверить по ссылке» (UrlCheckCard.tsx) — состояние читается

@@ -167,6 +167,7 @@ class TestЧерезПриложение:
                                        files={"file": ("скан.pdf", io.BytesIO(PACK), "application/pdf")})
         upload = await db_session.get(Upload, uuid.UUID(first.json()["id"]))
         upload.transcript = "распознанный текст из прошлого раза"
+        upload.transcription_status = "done"
         await db_session.commit()
 
         again = await auth_client.post(f"/api/uploads?space_id={space_id}",
@@ -174,3 +175,70 @@ class TestЧерезПриложение:
 
         assert again.json()["pdf_text"] == "распознанный текст из прошлого раза"
         assert again.json()["pdf_ocr_queued"] is False
+
+
+class TestСостояниеРаспознавания:
+    """Редактор ставит рядом с файлом «обрабатывается…» только когда
+    обработка действительно идёт: заменить надпись потом некому."""
+
+    PHOTO = b"\xff\xd8\xff zdjecie paragonu" + b"y" * 500
+
+    async def _send(self, auth_client, space_id):
+        return await auth_client.post(
+            f"/api/uploads?space_id={space_id}",
+            files={"file": ("paragon.jpg", io.BytesIO(self.PHOTO), "image/jpeg")},
+        )
+
+    async def test_новая_картинка_ждёт_распознавания(self, auth_client):
+        space_id = (await auth_client.post("/api/spaces", json={"name": "Dom"})).json()["id"]
+
+        assert (await self._send(auth_client, space_id)).json()["recognition"] == "waiting"
+
+    async def test_повтор_пока_идёт_распознавание_тоже_ждёт(self, auth_client):
+        space_id = (await auth_client.post("/api/spaces", json={"name": "Dom"})).json()["id"]
+        await self._send(auth_client, space_id)
+
+        assert (await self._send(auth_client, space_id)).json()["recognition"] == "waiting"
+
+    async def test_повтор_распознанной_картинки_готов_сразу(self, auth_client, db_session):
+        space_id = (await auth_client.post("/api/spaces", json={"name": "Dom"})).json()["id"]
+        first = await self._send(auth_client, space_id)
+        upload = await db_session.get(Upload, uuid.UUID(first.json()["id"]))
+        upload.transcription_status = "done"
+        upload.transcript = "Paragon: chleb 4,50 zł"
+        await db_session.commit()
+
+        again = await self._send(auth_client, space_id)
+
+        assert again.json()["id"] == first.json()["id"]
+        assert again.json()["recognition"] == "done"
+
+    async def test_повтор_картинки_без_текста_ничего_не_обещает(self, auth_client, db_session):
+        space_id = (await auth_client.post("/api/spaces", json={"name": "Dom"})).json()["id"]
+        first = await self._send(auth_client, space_id)
+        upload = await db_session.get(Upload, uuid.UUID(first.json()["id"]))
+        upload.transcription_status = "done"
+        upload.transcript = ""
+        await db_session.commit()
+
+        assert (await self._send(auth_client, space_id)).json()["recognition"] is None
+
+    async def test_без_автообработки_ничего_не_обещает(self, auth_client, db_session, test_user):
+        test_user.auto_process_uploads = False
+        await db_session.commit()
+        space_id = (await auth_client.post("/api/spaces", json={"name": "Dom"})).json()["id"]
+
+        assert (await self._send(auth_client, space_id)).json()["recognition"] is None
+
+    async def test_повтор_pdf_в_очереди_держит_карточку_в_ожидании(self, auth_client, db_session):
+        space_id = (await auth_client.post("/api/spaces", json={"name": "Dom"})).json()["id"]
+        first = await auth_client.post(f"/api/uploads?space_id={space_id}",
+                                       files={"file": ("umowa.pdf", io.BytesIO(PACK), "application/pdf")})
+        upload = await db_session.get(Upload, uuid.UUID(first.json()["id"]))
+        upload.transcription_status = "processing"
+        await db_session.commit()
+
+        again = await auth_client.post(f"/api/uploads?space_id={space_id}",
+                                       files={"file": ("umowa.pdf", io.BytesIO(PACK), "application/pdf")})
+
+        assert again.json()["pdf_ocr_queued"] is True
