@@ -26,6 +26,8 @@ import ActivityView from "../components/ActivityView";
 import DocumentsView from "../components/DocumentsView";
 import OfflineBanner from "../components/OfflineBanner";
 import OfflineFlushNotice from "../components/OfflineFlushNotice";
+import UploadsDock from "../components/UploadsDock";
+import { uploadQueue } from "../lib/uploadQueue";
 import BottomNav, { type BottomNavTab } from "../components/BottomNav";
 import CreateSheet from "../components/CreateSheet";
 import DueReminderCard from "../components/DueReminderCard";
@@ -737,7 +739,8 @@ export default function AppShell() {
         <div className="fixed inset-x-0 top-0 z-[100] flex flex-wrap items-center justify-center gap-2 bg-warning px-3 py-2 text-center text-sm font-medium text-white shadow">
           Доступна новая версия — эта вкладка устарела и больше не сохраняет правки, чтобы не затереть чужие.
           <button
-            onClick={() => window.location.reload()}
+            // Идут загрузки файлов — сначала спросим (окно в UploadsDock).
+            onClick={() => uploadQueue.guardLeave("reload", () => window.location.reload())}
             className="rounded bg-surface px-3 py-1 text-xs font-semibold text-warning hover:bg-warning/10"
           >
             Обновить страницу
@@ -1092,6 +1095,7 @@ export default function AppShell() {
         )}
       </main>
       </div>
+      <UploadsDock onOpenNote={openRecentItem} />
       {/* В редакторе панели нет: там снизу панель форматирования над
           клавиатурой, а «назад» — в шапке. */}
       {mobileView !== "editor" && (

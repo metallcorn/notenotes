@@ -31,7 +31,6 @@ import {
 } from "lucide-react";
 import type { ContentWidth } from "../lib/storage";
 import AiMenu, { type AiAction } from "./AiMenu";
-import Spinner from "./Spinner";
 
 function ToolbarButton({
   onClick,
@@ -76,8 +75,6 @@ export default function EditorToolbar({
   onInsertFile,
   onOpenRecorder,
   onInsertTable,
-  uploadProgress,
-  uploadBatch,
   contentWidth,
   onContentWidthChange,
   onAiAction,
@@ -93,8 +90,6 @@ export default function EditorToolbar({
   onInsertFile: () => void;
   onOpenRecorder?: () => void;
   onInsertTable?: () => void;
-  uploadProgress: number | null;
-  uploadBatch: { current: number; total: number } | null;
   contentWidth: ContentWidth;
   onContentWidthChange: (width: ContentWidth) => void;
   onAiAction: (action: AiAction, instruction?: string) => void;
@@ -140,7 +135,6 @@ export default function EditorToolbar({
   };
 
   if (!editor) return null;
-  const uploading = uploadProgress !== null;
   const dark = variant === "dark";
   // Внутри компонента все ToolbarButton получают dark одним местом.
   const TB = (p: Omit<Parameters<typeof ToolbarButton>[0], "dark">) => <ToolbarButton {...p} dark={dark} />;
@@ -298,22 +292,18 @@ export default function EditorToolbar({
         </TB>
       )}
       <span className={`mx-1 h-4 w-px shrink-0 ${sep}`} />
-      <TB title="Картинка" disabled={uploading} onClick={onInsertImage}>
-        {uploading ? <Spinner size={16} /> : <ImageIcon size={16} />}
+      {/* Кнопки не блокируются на время загрузки: она идёт в фоне
+          (lib/uploadQueue.ts), и следующий файл можно класть сразу. */}
+      <TB title="Картинка" onClick={onInsertImage}>
+        <ImageIcon size={16} />
       </TB>
-      <TB title="Файл" disabled={uploading} onClick={onInsertFile}>
-        {uploading ? <Spinner size={16} /> : <FileUp size={16} />}
+      <TB title="Файл" onClick={onInsertFile}>
+        <FileUp size={16} />
       </TB>
       {onOpenRecorder && (
         <TB title="Записать аудио" onClick={onOpenRecorder}>
           <Mic size={16} />
         </TB>
-      )}
-      {uploading && (
-        <span className={`shrink-0 text-xs tabular-nums ${dark ? "text-nav-muted" : "text-subtle"}`}>
-          {uploadBatch && uploadBatch.total > 1 ? `${uploadBatch.current}/${uploadBatch.total} · ` : ""}
-          {uploadProgress}%
-        </span>
       )}
       <span className={`mx-1 h-4 w-px shrink-0 ${sep}`} />
       <TB title="Отменить" disabled={!editor.can().undo()} onClick={() => editor.chain().focus().undo().run()}>

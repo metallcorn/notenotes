@@ -34,6 +34,7 @@ import DigestSettings from "./DigestSettings";
 import McpSettings from "./McpSettings";
 import { isPushSupported, usePushSubscription } from "../lib/usePushSubscription";
 import Spinner from "./Spinner";
+import { uploadQueue } from "../lib/uploadQueue";
 
 const SECTIONS = [
   { key: "assistant", label: "Ассистент", icon: Bot },
@@ -271,7 +272,7 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
               ))}
             </div>
             <button
-              onClick={() => logout.mutate()}
+              onClick={() => uploadQueue.guardLeave("logout", () => logout.mutate())}
               className="mt-3 h-[52px] w-full rounded-2xl bg-surface text-[15px] font-extrabold text-danger shadow-card"
             >
               {t("settings.logout")}

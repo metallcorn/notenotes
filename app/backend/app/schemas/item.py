@@ -58,6 +58,10 @@ class ItemCreate(BaseModel):
     vault: dict | None = None
 
 
+class AttachUploadIn(BaseModel):
+    upload_id: uuid.UUID
+
+
 class ItemUpdate(BaseModel):
     """Как и FolderUpdate — поля применяются, только если явно присутствуют
     в теле запроса (model_fields_set), иначе folder_id=null нельзя было бы

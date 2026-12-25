@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import FileResponse
 from starlette.requests import Request
 
+from app import incoming
 from app.core.config import get_settings
 from app.autotag import run_worker as run_autotag_worker
 from app.embeddings import run_backfill as run_embedding_backfill, run_worker as run_embedding_worker
@@ -130,6 +131,7 @@ async def _once(name: str, task) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    incoming.clear_stale()
     sweep_task = asyncio.create_task(_supervised("cleanup_sweep", run_periodic_sweep))
     transcription_task = asyncio.create_task(_supervised("transcription", run_transcription_worker))
     vision_task = asyncio.create_task(_supervised("vision", run_vision_worker))
@@ -185,6 +187,10 @@ async def lifespan(app: FastAPI):
 # нет (CLAUDE.md, осознанно) — гасить не для кого, включать обратно
 # временно вручную, если понадобится.
 app = FastAPI(title="Notenotes", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+# Приём тела запроса: временные файлы — на шифрованный том, слишком
+# большой запрос — отказ до чтения (app/incoming.py).
+incoming.use_encrypted_tempdir()
+app.add_middleware(incoming.BodySizeGate)
 app.include_router(ai_text.router)
 app.include_router(auth.router)
 app.include_router(calendar.router)

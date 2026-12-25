@@ -12,6 +12,7 @@ import {
   encryptFileBlob,
   generateSalt,
 } from "../lib/vaultCrypto";
+import { trackSave } from "../lib/savesInFlight";
 import { getVaultKey, unlockVault, useVaultUnlocked } from "../lib/vaultSession";
 import type {
   AssistantMemoryFact,
@@ -691,46 +692,48 @@ export function useCreateItem() {
 
 export function useUpdateItem() {
   const qc = useQueryClient();
+  type Vars = {
+    id: string;
+    title?: string;
+    content?: string;
+    folder_id?: string | null;
+    icon?: string | null;
+    color?: string | null;
+    pinned?: boolean;
+    player?: PlayerSettings | null;
+  };
   return useMutation({
-    mutationFn: async ({
-      id,
-      ...payload
-    }: {
-      id: string;
-      title?: string;
-      content?: string;
-      folder_id?: string | null;
-      icon?: string | null;
-      color?: string | null;
-      pinned?: boolean;
-      player?: PlayerSettings | null;
-    }) => {
-      const cached = qc.getQueryData<Item>(["item", id]);
-      const key = cached ? getVaultKey(cached.space_id) : undefined;
-      if (!key || (payload.title === undefined && payload.content === undefined)) {
-        return api.patch<Item>(`/items/${id}`, payload);
-      }
-      // Незашифрованное поле (например, только title меняется) сохраняет
-      // старый шифротекст, а не теряет его — иначе сохранение одного поля
-      // стёрло бы шифротекст другого.
-      const vault: { title?: EncryptedField; content?: EncryptedField } = { ...cached?.vault };
-      const body: typeof payload & { vault?: typeof vault } = { ...payload };
-      if (payload.title !== undefined) {
-        vault.title = await encryptField(key, payload.title);
-        body.title = VAULT_PLACEHOLDER;
-      }
-      if (payload.content !== undefined) {
-        vault.content = await encryptField(key, payload.content);
-        body.content = VAULT_PLACEHOLDER;
-      }
-      body.vault = vault;
-      return api.patch<Item>(`/items/${id}`, body);
-    },
+    // trackSave: фоновая загрузка ждёт, пока сохранения заметки улягутся,
+    // прежде чем просить сервер дописать файл (lib/savesInFlight.ts).
+    mutationFn: (vars: Vars) => trackSave(vars.id, save(vars)),
     onSuccess: (item) => {
       qc.setQueryData(["item", item.id], item);
       qc.invalidateQueries({ queryKey: ["items", item.space_id] });
     },
   });
+
+  async function save({ id, ...payload }: Vars): Promise<Item> {
+    const cached = qc.getQueryData<Item>(["item", id]);
+    const key = cached ? getVaultKey(cached.space_id) : undefined;
+    if (!key || (payload.title === undefined && payload.content === undefined)) {
+      return api.patch<Item>(`/items/${id}`, payload);
+    }
+    // Незашифрованное поле (например, только title меняется) сохраняет
+    // старый шифротекст, а не теряет его — иначе сохранение одного поля
+    // стёрло бы шифротекст другого.
+    const vault: { title?: EncryptedField; content?: EncryptedField } = { ...cached?.vault };
+    const body: typeof payload & { vault?: typeof vault } = { ...payload };
+    if (payload.title !== undefined) {
+      vault.title = await encryptField(key, payload.title);
+      body.title = VAULT_PLACEHOLDER;
+    }
+    if (payload.content !== undefined) {
+      vault.content = await encryptField(key, payload.content);
+      body.content = VAULT_PLACEHOLDER;
+    }
+    body.vault = vault;
+    return api.patch<Item>(`/items/${id}`, body);
+  }
 }
 
 export function useMoveItemSpace() {

@@ -72,7 +72,10 @@ async def run_python(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     if user is None:
         return {"error": "Песочница не настроена на сервере"}
 
-    with tempfile.TemporaryDirectory(prefix="sandbox-") as tmpdir:
+    # Каталог назван явно: временные файлы процесса по умолчанию живут на
+    # томе с загрузками (app/incoming.py), а чужому коду рядом с файлами
+    # пользователей делать нечего.
+    with tempfile.TemporaryDirectory(prefix="sandbox-", dir="/tmp") as tmpdir:
         os.chown(tmpdir, user.pw_uid, user.pw_gid)
         os.chmod(tmpdir, 0o700)
 

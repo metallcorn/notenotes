@@ -7,13 +7,14 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import collab, realtime, routines
+from app import collab, note_attachments, realtime, routines
 from app.autotag import enqueue_autotag, suggest_tags_now
 from app.embeddings import INDEXABLE_TYPES, enqueue_embedding
 from app.db import get_db
 from app.deps import ensure_space_access, get_current_user, is_vault_space
 from app.models import Folder, Item, ItemTag, ItemVersion, Notification, Space, SpaceMember, Tag, Upload, User
 from app.schemas.item import (
+    AttachUploadIn,
     DetectedEventDismissIn,
     DetectedEventOut,
     ItemCreate,
@@ -500,6 +501,31 @@ async def update_item(
     if item.material_type in INDEXABLE_TYPES:
         enqueue_embedding(item.id)
 
+    return await _serialize(db, item, user.id)
+
+
+@router.post("/{item_id}/attachments", response_model=ItemOut)
+async def attach_upload(
+    item_id: uuid.UUID,
+    payload: AttachUploadIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ItemOut:
+    """Файл, который догрузился, когда его заметка уже закрыта, —
+    дописывается в её конец (app/note_attachments.py)."""
+    item = await _get_accessible_item(db, user, item_id)
+    if item.material_type != "note":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Файл прикрепляется только к заметке")
+    if await is_vault_space(db, item.space_id):
+        # Содержимое заметки сейфа сервер не читает и не пишет: на нём
+        # шифротекст. Такой файл ждёт, пока заметку откроют.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "В сейфе файл прикрепляет сама открытая заметка")
+    upload = await db.get(Upload, payload.upload_id)
+    if upload is None or upload.space_id != item.space_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Файл не найден")
+    if str(upload.id) not in item.content:
+        await _check_note_attachments_size(db, f"{item.content}\n/api/uploads/{upload.id}")
+    await note_attachments.attach(db, item, upload, user.id)
     return await _serialize(db, item, user.id)
 
 

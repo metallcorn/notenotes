@@ -77,15 +77,46 @@ async function postForBlob(path: string, body: unknown): Promise<Blob> {
 // виде — только XMLHttpRequest умеет xhr.upload.onprogress. Видео на
 // десятки-сотни МБ грузится не мгновенно, и раньше пользователь просто не
 // видел, что вообще происходит (жалоба).
-function uploadWithProgress<T>(path: string, form: FormData, onProgress?: (pct: number) => void): Promise<T> {
+//
+// signal — отмена и обрыв по «тишине». Без второго передача по умершей
+// мобильной сети висела бы бесконечно: соединение формально живо, байты
+// не идут, и ни ошибки, ни конца.
+const UPLOAD_STALL_MS = 90_000;
+// Тело ушло целиком — сервер считает хэш и разбирает файл; ждём дольше.
+const UPLOAD_RESPONSE_MS = 300_000;
+
+function uploadWithProgress<T>(
+  path: string,
+  form: FormData,
+  onProgress?: (pct: number, fraction: number) => void,
+  signal?: AbortSignal,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let stalled = false;
+    const watch = (ms: number) => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        xhr.abort();
+      }, ms);
+    };
+    const onAbortSignal = () => xhr.abort();
+    const settle = () => {
+      clearTimeout(stallTimer);
+      signal?.removeEventListener("abort", onAbortSignal);
+    };
+
     xhr.open("POST", `${BASE}${path}`);
     xhr.withCredentials = true;
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100));
+      watch(UPLOAD_STALL_MS);
+      if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100), e.loaded / e.total);
     };
+    xhr.upload.onload = () => watch(UPLOAD_RESPONSE_MS);
     xhr.onload = () => {
+      settle();
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText) as T);
@@ -102,7 +133,20 @@ function uploadWithProgress<T>(path: string, form: FormData, onProgress?: (pct: 
       }
       reject(new ApiError(xhr.status, message));
     };
-    xhr.onerror = () => reject(new ApiError(0, "Сетевая ошибка"));
+    xhr.onerror = () => {
+      settle();
+      reject(new ApiError(0, "Сетевая ошибка"));
+    };
+    xhr.onabort = () => {
+      settle();
+      reject(new ApiError(0, stalled ? "Сетевая ошибка" : "Отменено"));
+    };
+    if (signal?.aborted) {
+      reject(new ApiError(0, "Отменено"));
+      return;
+    }
+    signal?.addEventListener("abort", onAbortSignal);
+    watch(UPLOAD_STALL_MS);
     xhr.send(form);
   });
 }

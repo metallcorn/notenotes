@@ -715,3 +715,49 @@ body {
     animation: none;
   }
 }
+
+/* Полоса загрузки файла (components/UploadProgressBar.tsx). Жалоба
+   владельца 24.12: вместо прогресса — «просто мигающая загрузка». По
+   заполненной части бежит блик: видно, что передача жива, даже когда
+   процент секунду не меняется. Ширина меняется плавно — события прогресса
+   приходят рывками, и без перехода полоса дёргалась бы. */
+.upload-bar-fill {
+  position: relative;
+  overflow: hidden;
+  transition: width 0.3s ease-out;
+}
+.upload-bar-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.5), transparent);
+  transform: translateX(-100%);
+  animation: upload-bar-shine 1.7s ease-in-out infinite;
+}
+@keyframes upload-bar-shine {
+  to { transform: translateX(100%); }
+}
+/* Ждём, а доли нет (очередь, вписывание в заметку): короткий отрезок
+   ходит по полосе из края в край. */
+.upload-bar-waiting {
+  width: 35%;
+  animation: upload-bar-slide 1.4s ease-in-out infinite alternate;
+}
+@keyframes upload-bar-slide {
+  from { transform: translateX(-20%); }
+  to { transform: translateX(205%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .upload-bar-fill {
+    transition: none;
+  }
+  .upload-bar-fill::after {
+    animation: none;
+    display: none;
+  }
+  .upload-bar-waiting {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}

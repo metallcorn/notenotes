@@ -5,6 +5,7 @@ import { applyTheme, watchSystemTheme } from "../lib/theme";
 import { uiStorage, type Theme } from "../lib/storage";
 import { OPEN_FEEDBACK_EVENT } from "./FeedbackWidget";
 import SettingsModal from "./SettingsModal";
+import { uploadQueue } from "../lib/uploadQueue";
 
 const THEME_OPTIONS: { value: Theme; label: string; Icon: typeof Sun }[] = [
   { value: "light", label: "Светлая", Icon: Sun },
@@ -124,7 +125,7 @@ export default function UserMenu({
               Оставить отзыв
             </button>
             <button
-              onClick={() => logout.mutate()}
+              onClick={() => uploadQueue.guardLeave("logout", () => logout.mutate())}
               className="flex min-h-11 w-full items-center gap-2.5 px-4 text-left text-sm font-semibold text-secondary hover:bg-muted"
             >
               <LogOut size={14} />

@@ -26,6 +26,8 @@ import { takePendingNoteAction } from "../lib/pendingNoteAction";
 import { uiStorage, type ContentWidth } from "../lib/storage";
 import { useContentScale, useScaleScrollAnchor, useZoomGestures } from "../lib/contentScale";
 import { useNoteAutosave } from "../lib/useNoteAutosave";
+import { splitByUploadLimit, type RejectedUpload } from "../lib/uploadLimits";
+import { newUploadId, uploadQueue, useHasActiveUploads, type DeliveryResult, type UploadTask } from "../lib/uploadQueue";
 import TableOfContentsPanel from "./TableOfContentsPanel";
 import { useVersionCheck } from "../lib/useVersionCheck";
 import { getVaultKey } from "../lib/vaultSession";
@@ -48,7 +50,6 @@ import {
   useSuggestTags,
   useTags,
   useUpdateItem,
-  useUploadFile,
 } from "../api/hooks";
 import VersionHistoryPanel from "./VersionHistoryPanel";
 import EditorToolbar from "./EditorToolbar";
@@ -63,6 +64,7 @@ import CodeBlockToolbar from "./CodeBlockToolbar";
 import TableToolbar from "./TableToolbar";
 import Spinner from "./Spinner";
 import ConfirmDialog from "./ConfirmDialog";
+import UploadTooBigDialog from "./UploadTooBigDialog";
 import MoveItemModal from "./MoveItemModal";
 import ReminderModal from "./ReminderModal";
 import { scrollToText } from "../lib/findInDoc";
@@ -378,7 +380,6 @@ export default function NoteEditor({
   const updateItem = useUpdateItem();
   const deleteItem = useDeleteItem(item?.space_id);
   const archiveItem = useArchiveItem(item?.space_id);
-  const uploadFile = useUploadFile(item?.space_id);
   // OCR/расшифровка видео никогда не запускаются для сейфа (бэкенд не
   // видит plaintext) — плейсхолдер "обрабатывается…" никогда не заменился
   // бы, застряв в заметке навсегда. insertImage/insertUploadedFile ниже
@@ -455,8 +456,11 @@ export default function NoteEditor({
   const readerItemId = useRef<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [uploadBatch, setUploadBatch] = useState<{ current: number; total: number } | null>(null);
+  // Загрузку файлов ведёт общая очередь (lib/uploadQueue.ts), а не редактор:
+  // он один на все заметки, и после перехода к другой заметке вести её
+  // было бы некому. Здесь — только то, что касается открытой заметки.
+  const hasActiveUploads = useHasActiveUploads(itemId);
+  const [rejectedUploads, setRejectedUploads] = useState<{ rejected: RejectedUpload[]; someAccepted: boolean } | null>(null);
   const [recordingPanelOpen, setRecordingPanelOpen] = useState(false);
   const [recordingInsertPos, setRecordingInsertPos] = useState<number | null>(null);
 
@@ -494,7 +498,7 @@ export default function NoteEditor({
   // useMemo([]) приём — файлы из буфера обмена (Ctrl+V) и из
   // перетаскивания снаружи (файловый менеджер ОС) — обе реальные жалобы,
   // ни то ни другое раньше вообще ничего не делало — грузятся через
-  // pasteFiles, которая замыкает item/editor/uploadFile — все они меняются между
+  // pasteFiles, которая замыкает item/editor/mode — все они меняются между
   // рендерами, поэтому доступ только через ref, обновляемый каждый рендер
   // (в отличие от onOpenItemRef, зависимость тут — сразу много изменчивых
   // значений, проще обновлять без списка deps, чем перечислять их все).
@@ -512,6 +516,11 @@ export default function NoteEditor({
   const collabProviderRef = useRef<CollabProvider | null>(null);
   const collabItemIdRef = useRef<string | null>(null);
   const switchTokenRef = useRef(0);
+  // Номер перехода, который ДОШЁЛ до конца (документ заметки в редакторе,
+  // а для совместной — ещё и комната подключена). Не равен switchTokenRef —
+  // редактор сейчас посреди загрузки или переподключения, и вставленное в
+  // него будет затёрто пришедшим содержимым (см. receiveUpload ниже).
+  const initDoneTokenRef = useRef(-1);
   const [collabStatus, setCollabStatus] = useState<CollabStatus | null>(null);
 
   // Реальный найденный баг (пойман через отчёт ErrorBoundary — "can't
@@ -832,11 +841,13 @@ export default function NoteEditor({
           // базовую точку с тем, что РЕАЛЬНО оказалось в редакторе после
           // setContent (уже с учётом любой такой нормализации), а не с
           // сырым серверным значением — тогда нечего "досохранять".
+          restoreUploadCards(item.id);
           const normalized = editor.storage.markdown.getMarkdown();
           setContent(normalized);
           savedRef.current = { ...savedRef.current, content: normalized };
         }
         initializedItemIdRef.current = item.id;
+        initDoneTokenRef.current = token;
         setStatus(hasUnseenLocalEdit ? "saving" : "idle");
         setCollabStatus(null);
         return;
@@ -905,10 +916,12 @@ export default function NoteEditor({
       // молча "досохранит" эту нормализацию как правку пользователя (баг:
       // просто открыл заметку, ничего не трогал — она подскочила в топ
       // списка и обзавелась лишней версией).
+      restoreUploadCards(item.id);
       const normalized = editor.storage.markdown.getMarkdown();
       setContent(normalized);
       savedRef.current = { ...savedRef.current, content: normalized };
       initializedItemIdRef.current = item.id;
+      initDoneTokenRef.current = token;
       setStatus("idle");
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1003,9 +1016,13 @@ export default function NoteEditor({
       // может дописать TrailingParagraph-абзац — берём то, что РЕАЛЬНО
       // оказалось в редакторе, не голый freshContent с сервера, иначе
       // переподключение само по себе создаёт лишнюю версию/автосейв.
+      // Комнату пересеяли содержимым с сервера — карточек идущих загрузок
+      // в нём нет (в Markdown они не пишутся), возвращаем их на экран.
+      restoreUploadCards(item.id);
       const normalized = editor.storage.markdown.getMarkdown();
       setContent(normalized);
       savedRef.current = { ...savedRef.current, content: normalized };
+      initDoneTokenRef.current = token;
       })();
     }, reconnectDelayMs);
     return () => clearTimeout(timer);
@@ -1094,18 +1111,13 @@ export default function NoteEditor({
   //
   // Реальный найденный баг (мобильная загрузка нескольких фото подряд):
   // hasPendingLocalEdit защищает только от затирания уже НАБРАННОГО текста
-  // — но при пакетной загрузке (onPickImage) картинки вставляются
-  // командами editor.chain()...run() между await'ами сетевой загрузки.
-  // Если распознавание ПЕРВОЙ картинки успевает завершиться и прилетает
-  // WS-уведомление, пока editor только что синхронно вставил ВТОРУЮ (но
-  // React ещё не перерендерил content-state), это окно между вставкой в
-  // ProseMirror и обновлением content успевало проскочить проверку —
-  // setContent(item.content) с сервера подменял собой весь документ и
-  // безвозвратно стирал только что вставленную, ещё не сохранённую
-  // картинку. uploadBatch — явный флаг "идёт пакетная загрузка", не
-  // зависящий от таймингов React-рендера — откладываем подхват фонового
-  // результата до её завершения (см. onPickImage/onPickFile: там же
-  // refetchItem() досогласовывает пропущенное по её окончании).
+  // — но готовые файлы вставляются командами редактора, и между вставкой
+  // в ProseMirror и обновлением content-state есть окно. Если в него
+  // прилетало распознавание предыдущей картинки, setContent(item.content)
+  // с сервера подменял весь документ и стирал только что вставленную, ещё
+  // не сохранённую. hasActiveUploads — явный флаг «у этой заметки идут
+  // загрузки», не зависящий от таймингов рендера: подхват откладывается
+  // до их конца (эффект перезапустится сам — флаг в зависимостях).
   useEffect(() => {
     if (!item || item.id !== loadedItemIdRef.current) return;
     // Пока у этой заметки живо совместное редактирование, за синхронизацию
@@ -1113,7 +1125,7 @@ export default function NoteEditor({
     // документа отсюда поверх него не читает, а ЛОМАЕТ привязку sync-плагина
     // к содержимому редактора.
     if (collabItemIdRef.current === item.id) return;
-    if (uploadBatch) return;
+    if (hasActiveUploads) return;
     if (item.content === savedRef.current.content) return;
     const hasPendingLocalEdit = content !== savedRef.current.content || title !== savedRef.current.title;
     if (hasPendingLocalEdit) return;
@@ -1122,7 +1134,7 @@ export default function NoteEditor({
     editor?.commands.setContent(item.content || "");
     if (editor) settleOnText(editor);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item?.content, uploadBatch]);
+  }, [item?.content, hasActiveUploads]);
 
   // Автосохранение с дебаунсом. Каждое изменение title/content создаёт
   // на бэкенде запись в item_versions — поэтому не сохраняем на каждый
@@ -1141,6 +1153,33 @@ export default function NoteEditor({
   useEffect(() => {
     updateAvailableRef.current = updateAvailable;
   }, [updateAvailable]);
+
+  // Открытая заметка сама принимает свои готовые файлы от очереди загрузок
+  // (receiveUpload ниже). Через ref — по той же причине, что pasteFilesRef:
+  // функция замыкает полкомпонента и меняется каждый рендер, а подписка
+  // должна жить, пока открыта заметка.
+  const receiveUploadRef = useRef<(task: UploadTask) => DeliveryResult>(() => "later");
+  // Ставил ли человек курсор в ЭТУ заметку: у только что открытого
+  // редактора выделение тоже есть — в самом начале, — но это не место,
+  // которое кто-то выбрал (см. addFiles).
+  const cursorPlacedRef = useRef(false);
+  useEffect(() => {
+    cursorPlacedRef.current = false;
+  }, [itemId]);
+  useEffect(() => {
+    if (!editor) return;
+    const mark = () => {
+      cursorPlacedRef.current = true;
+    };
+    editor.on("focus", mark);
+    return () => {
+      editor.off("focus", mark);
+    };
+  }, [editor]);
+  useEffect(() => {
+    receiveUploadRef.current = receiveUpload;
+  });
+  useEffect(() => uploadQueue.registerNote(itemId, (task) => receiveUploadRef.current(task)), [itemId]);
 
   // Автосохранение и досохранение при уходе — в отдельном хуке
   // (lib/useNoteAutosave.ts). Вынесено после реальной потери данных
@@ -1398,31 +1437,26 @@ export default function NoteEditor({
   // после него — уже нет). Фикс — явная позиция вставки, не зависящая от
   // live-выделения: insertContentAt(pos, [...]) одним вызовом, картинка
   // и плейсхолдер как единый content-массив (не два раздельных чейн-шага,
-  // где один может выполниться без другого). Функция возвращает позицию
-  // ПОСЛЕ вставленного — следующий файл в пачке продолжает оттуда же, а
-  // не заново от live-selection.
+  // где один может выполниться без другого).
   function insertImageAt(
     pos: number | { from: number; to: number },
     uploaded: { id: string; url: string },
     sourceFile?: File,
-  ): number {
+  ) {
     // Плейсхолдер — точная строка, которую backend ищет и заменяет на
     // готовое описание/OCR (app/vision.py, placeholder_text()); должна
     // совпадать 1:1, тот же приём, что и у видео-расшифровки. В сейфе
     // OCR никогда не запускается (бэкенд не видит plaintext) — плейсхолдер
     // никто не заменит, вставлять его там нельзя, застрянет навсегда.
     const placeholder = `⏳ Описание изображения ${uploaded.id} обрабатывается…`;
-    let nextPos = typeof pos === "number" ? pos : pos.from;
-    if (mode === "wysiwyg" && editor) {
+    if (mode !== "raw" && editor) {
       const content: Record<string, unknown>[] = [{ type: "image", attrs: { src: uploaded.url } }];
       if (!isVaultNote) content.push({ type: "paragraph", content: [{ type: "text", text: placeholder }] });
-      editor.chain().focus().insertContentAt(pos, content).run();
-      nextPos = editor.state.selection.to;
+      editor.chain().insertContentAt(pos, content, { updateSelection: false }).run();
     } else {
       setContent((c) => `${c}\n\n![](${uploaded.url})\n\n${isVaultNote ? "" : placeholder + "\n"}`);
     }
     if (isVaultNote && sourceFile) patchLocalPreview("img", uploaded.url, sourceFile);
-    return nextPos;
   }
 
   function insertUploadedFileAt(
@@ -1438,9 +1472,10 @@ export default function NoteEditor({
       size_bytes: number;
     },
     sourceFile?: File,
-  ): number {
+  ) {
     if (uploaded.content_type.startsWith("image/")) {
-      return insertImageAt(pos, uploaded, sourceFile);
+      insertImageAt(pos, uploaded, sourceFile);
+      return;
     }
     const isVideo = uploaded.content_type.startsWith("video/");
     const isAudio = uploaded.content_type.startsWith("audio/");
@@ -1464,38 +1499,45 @@ export default function NoteEditor({
     // плеер сам по себе и есть превью, ждать нечего.
     // Текст файла (pdf_text/preview_text) в узел больше не кладём: бэкенд
     // сохранил его в загрузку, карточка возьмёт оттуда (lib/attachmentText.ts).
-    let nextPos = typeof pos === "number" ? pos : pos.from;
-    if (mode === "wysiwyg" && editor) {
+    // Не "wysiwyg", а «не raw»: в «Просмотре» (на телефоне заметка
+    // открывается в нём) документ тот же самый, меняется только editable.
+    // Без .focus() и без переноса курсора: файл мог грузиться минуты, и
+    // человек давно печатает в другом месте заметки — выдёргивать его
+    // оттуда (а на телефоне ещё и поднимать клавиатуру) нельзя.
+    if (mode !== "raw" && editor) {
       if (isVideo) {
         const content: Record<string, unknown>[] = [
           { type: "video", attrs: { src: uploaded.url, filename: uploaded.filename, size: uploaded.size_bytes || null } },
         ];
         if (!isVaultNote) content.push({ type: "paragraph", content: [{ type: "text", text: placeholder }] });
-        editor.chain().focus().insertContentAt(pos, content).run();
-        nextPos = editor.state.selection.to;
+        editor.chain().insertContentAt(pos, content, { updateSelection: false }).run();
         if (isVaultNote && sourceFile) patchLocalPreview("video", uploaded.url, sourceFile);
       } else if (isAudio) {
         editor
           .chain()
-          .focus()
-          .insertContentAt(pos, { type: "audio", attrs: { src: uploaded.url, filename: uploaded.filename } })
+          .insertContentAt(
+            pos,
+            { type: "audio", attrs: { src: uploaded.url, filename: uploaded.filename } },
+            { updateSelection: false },
+          )
           .run();
-        nextPos = editor.state.selection.to;
         if (isVaultNote && sourceFile) patchLocalPreview("audio", uploaded.url, sourceFile);
       } else {
         editor
           .chain()
-          .focus()
-          .insertContentAt(pos, {
-            type: "documentAttachment",
-            attrs: {
-              url: uploaded.url,
-              filename: uploaded.filename,
-              processing: uploaded.pdf_ocr_queued,
+          .insertContentAt(
+            pos,
+            {
+              type: "documentAttachment",
+              attrs: {
+                url: uploaded.url,
+                filename: uploaded.filename,
+                processing: uploaded.pdf_ocr_queued,
+              },
             },
-          })
+            { updateSelection: false },
+          )
           .run();
-        nextPos = editor.state.selection.to;
       }
     } else if (isVideo) {
       const sizeAttr = uploaded.size_bytes ? ` data-size="${uploaded.size_bytes}"` : "";
@@ -1513,7 +1555,6 @@ export default function NoteEditor({
           `${c}\n\n${serializeDocumentAttachment(uploaded.url, uploaded.filename, "", uploaded.pdf_ocr_queued)}\n`,
       );
     }
-    return nextPos;
   }
 
   // Находит по tempId ещё живой узел-плейсхолдер в АКТУАЛЬНОМ документе —
@@ -1535,85 +1576,129 @@ export default function NoteEditor({
     return range;
   }
 
-  // Реальная жалоба: перетащил/выбрал файл — на холсте ничего не
-  // появлялось, пока не завершится вся загрузка (передача по сети + ответ
-  // сервера) — "не моментально, а с большой задержкой", хотя пользователь
-  // ожидал увидеть что-то сразу, "чтобы выглядело отзывчиво". Теперь на
-  // месте вставки СРАЗУ (ещё до begin запроса) появляется карточка
-  // "Загружается…" (uploadPlaceholder), которая заменяется на настоящую
-  // картинку/видео/аудио/документ по готовности — по tempId (см.
-  // findPlaceholderRange выше), а на ошибке — на текст с предупреждением,
-  // чтобы спиннер не остался висеть навсегда.
-  //
-  // Общая точка для всех трёх входов (кнопка «Картинка», кнопка «Файл»,
-  // вставка из буфера/drag-and-drop) — insertUploadedFileAt сам разбирает
-  // по content_type и вызывает insertImageAt для картинок, так что
-  // отдельная ветка для картиночного пикера не нужна.
-  //
-  // Грузим и вставляем ПОСЛЕДОВАТЕЛЬНО (не Promise.all) — реальная жалоба:
-  // с телефона нельзя было выбрать пачку файлов сразу, системный пикер
-  // даёт выбрать несколько, но код брал только files[0]; порядок вставки в
-  // заметке должен совпадать с порядком выбора, и один прогресс-бар на все
-  // параллельные загрузки не имел бы смысла.
-  async function uploadAndInsertFiles(files: File[], atPos?: number) {
-    if (!files.length || !item) return;
-    let pos: number | { from: number; to: number } = atPos ?? editor?.state.selection.to ?? 0;
-    try {
-      for (let i = 0; i < files.length; i++) {
-        setUploadBatch({ current: i + 1, total: files.length });
-        setUploadProgress(0);
+  // Конец документа для вставки «в хвост»: перед завершающим пустым
+  // абзацем, который держит TrailingParagraph, — иначе после каждого
+  // дописанного файла оставалась бы пустая строка над ним.
+  function docEndPos(): number {
+    if (!editor) return 0;
+    const { doc } = editor.state;
+    const last = doc.lastChild;
+    if (last && last.type.name === "paragraph" && last.childCount === 0) return doc.content.size - last.nodeSize;
+    return doc.content.size;
+  }
 
-        let tempId: string | null = null;
-        if (mode === "wysiwyg" && editor) {
-          tempId = crypto.randomUUID();
-          editor
-            .chain()
-            .focus()
-            .insertContentAt(pos, { type: "uploadPlaceholder", attrs: { tempId, filename: files[i].name } })
-            .run();
-          pos = editor.state.selection.to;
-        }
+  // Куда ставить карточку по курсору. В начале и в конце абзаца — рядом с
+  // ним, а не внутрь: вставка блока внутрь текста режет абзац надвое и
+  // оставляет пустую строку.
+  function cursorInsertPos(): number {
+    if (!editor) return 0;
+    const { $to, empty, to } = editor.state.selection;
+    if (empty && $to.depth === 1 && $to.parent.isTextblock && $to.parent.content.size > 0) {
+      if ($to.parentOffset === 0) return $to.before();
+      if ($to.parentOffset === $to.parent.content.size) return $to.after();
+    }
+    return to;
+  }
 
-        try {
-          const uploaded = await uploadFile.mutateAsync({ file: files[i], onProgress: setUploadProgress });
-          const range = tempId ? findPlaceholderRange(tempId) : null;
-          pos = insertUploadedFileAt(range ?? pos, uploaded, files[i]);
-        } catch (err) {
-          const range = tempId ? findPlaceholderRange(tempId) : null;
-          if (range && editor) {
-            editor
-              .chain()
-              .focus()
-              .insertContentAt(range, {
-                type: "paragraph",
-                content: [{ type: "text", text: `⚠️ Не удалось загрузить «${files[i].name}»` }],
-              })
-              .run();
-            pos = editor.state.selection.to;
-          }
-          throw err;
-        }
-      }
-    } finally {
-      setUploadProgress(null);
-      setUploadBatch(null);
+  // грузятся: карточки в Markdown не пишутся, в пришедшем содержимом их
+  // нет. Возвращаем — иначе «переключился и вернулся» выглядело бы как
+  // «загрузка пропала», ровно та жалоба, с которой всё началось.
+  function restoreUploadCards(noteId: string) {
+    if (!editor) return;
+    for (const task of uploadQueue.tasksForItem(noteId)) {
+      if (task.status === "done" || findPlaceholderRange(task.id)) continue;
+      editor
+        .chain()
+        .insertContentAt(
+          docEndPos(),
+          { type: "uploadPlaceholder", attrs: { tempId: task.id, filename: task.file.name } },
+          { updateSelection: false },
+        )
+        .run();
     }
   }
 
-  async function onPickImage(e: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = "";
-    await uploadAndInsertFiles(files);
+  // Файл выбран/вставлен/перетащен: сразу отказываем слишком большим,
+  // остальные отдаём очереди загрузок и ставим на их место карточку с
+  // прогрессом. Ничего не ждём: загрузка идёт в фоне, заметку можно
+  // закрыть — готовый файл найдёт её сам (receiveUpload ниже либо сервер).
+  //
+  // Общая точка для всех трёх входов (кнопка «Картинка», кнопка «Файл»,
+  // вставка из буфера/drag-and-drop) — что это за файл, разбирает
+  // insertUploadedFileAt по content_type уже после загрузки.
+  function addFiles(files: File[], atPos?: number) {
+    if (!files.length || !item) return;
+    const { accepted, rejected } = splitByUploadLimit(files);
+    if (rejected.length) setRejectedUploads({ rejected, someAccepted: accepted.length > 0 });
+    // Курсора в заметке нет (режим чтения, или в текст ни разу не
+    // щёлкали) — файл идёт в конец, а не в начало первой строки, где
+    // «стоит» выделение нетронутого редактора.
+    const atCursor = atPos !== undefined || (mode !== "view" && cursorPlacedRef.current);
+    let pos: number = atPos ?? cursorInsertPos();
+    for (const file of accepted) {
+      const id = newUploadId();
+      // Сначала очередь, потом карточка: карточка без задачи рисуется как
+      // «чужая загрузка».
+      uploadQueue.add({
+        id,
+        file,
+        itemId: item.id,
+        spaceId: item.space_id,
+        itemTitle: title.trim() || item.title,
+        // Любой из признаков сейфа — файл уйдёт только зашифрованным
+        // (нет ключа — очередь откажет, а не отправит открытым).
+        vault: isVaultNote || currentSpaceIsVault === true || !!item.vault,
+      });
+      if (mode !== "raw" && editor) {
+        const card = { type: "uploadPlaceholder", attrs: { tempId: id, filename: file.name } };
+        if (atCursor) {
+          const chain = mode === "view" ? editor.chain() : editor.chain().focus();
+          chain.insertContentAt(pos, card).run();
+          pos = editor.state.selection.to;
+        } else {
+          editor.chain().insertContentAt(docEndPos(), card, { updateSelection: false }).run();
+        }
+      }
+    }
   }
 
-  async function pasteFiles(files: File[], atPos?: number) {
-    await uploadAndInsertFiles(files, atPos);
+  // Очередь принесла готовый файл этой заметки. Ответ:
+  //  - "inserted" — вставили в документ, дальше его сохранит автосейв/Yjs;
+  //  - "later" — редактор сейчас не в том состоянии, спросите ещё раз
+  //    (очередь подождёт несколько секунд и отдаст файл серверу);
+  //  - "server" — эта вкладка сама ничего не сохранит, пусть допишет сервер.
+  // Каждая проверка здесь — про то, чтобы вставленное не пропало молча.
+  function receiveUpload(task: UploadTask): DeliveryResult {
+    if (!editor || !item || !task.uploaded) return "later";
+    // itemId уже сменился, а item ещё от прошлой заметки (или наоборот).
+    if (item.id !== itemId || task.itemId !== item.id) return "later";
+    // Документ этой заметки ещё не в редакторе, или редактор посреди
+    // переподключения: пришедшее содержимое затрёт вставку.
+    if (initializedItemIdRef.current !== item.id || initDoneTokenRef.current !== switchTokenRef.current) return "later";
+    // Устаревшая вкладка не сохраняет (см. updateAvailableRef выше).
+    if (updateAvailableRef.current) return "server";
+    // Обычная заметка сохраняется через совместное редактирование — без
+    // живой комнаты вставка осталась бы только на экране.
+    if (!task.vault && (collabItemIdRef.current !== item.id || collabStatus !== "connected")) return "later";
+    const range = mode === "raw" ? null : findPlaceholderRange(task.id);
+    insertUploadedFileAt(range ?? docEndPos(), task.uploaded, task.file);
+    return "inserted";
   }
 
-  async function onPickFile(e: ChangeEvent<HTMLInputElement>) {
+  function onPickImage(e: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
     e.target.value = "";
-    await uploadAndInsertFiles(files);
+    addFiles(files);
+  }
+
+  function pasteFiles(files: File[], atPos?: number) {
+    addFiles(files, atPos);
+  }
+
+  function onPickFile(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    addFiles(files);
   }
 
   if (!item) {
@@ -2124,8 +2209,6 @@ export default function NoteEditor({
                     setInsertTableModalOpen(true);
                   }
             }
-            uploadProgress={uploadProgress}
-            uploadBatch={uploadBatch}
             contentWidth={contentWidth}
             onContentWidthChange={changeContentWidth}
             onAiAction={applyAiAction}
@@ -2370,8 +2453,6 @@ export default function NoteEditor({
                       setInsertTableModalOpen(true);
                     }
               }
-              uploadProgress={uploadProgress}
-              uploadBatch={uploadBatch}
               contentWidth={contentWidth}
               onContentWidthChange={changeContentWidth}
               onAiAction={applyAiAction}
@@ -2399,6 +2480,14 @@ export default function NoteEditor({
       </div>
 
       {showLook && <NoteLookSheet item={item} onClose={() => setShowLook(false)} />}
+
+      {rejectedUploads && (
+        <UploadTooBigDialog
+          rejected={rejectedUploads.rejected}
+          someAccepted={rejectedUploads.someAccepted}
+          onClose={() => setRejectedUploads(null)}
+        />
+      )}
 
       {confirmingDelete && (
         <ConfirmDialog

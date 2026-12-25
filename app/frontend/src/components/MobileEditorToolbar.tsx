@@ -10,11 +10,10 @@ import Spinner from "./Spinner";
 // жирный, чекбокс, список, фото, голос. «+» раскрывает над ней полную
 // панель (тот же EditorToolbar, что на десктопе, в тёмном варианте).
 export default function MobileEditorToolbar(props: ComponentProps<typeof EditorToolbar>) {
-  const { editor, onInsertImage, onOpenRecorder, onOpenAssistant, uploadProgress, aiLoading } = props;
+  const { editor, onInsertImage, onOpenRecorder, onOpenAssistant, aiLoading } = props;
   const [expanded, setExpanded] = useState(false);
   const inset = useKeyboardInset();
   if (!editor) return null;
-  const uploading = uploadProgress !== null;
 
   const btn = (
     title: string,
@@ -74,7 +73,7 @@ export default function MobileEditorToolbar(props: ComponentProps<typeof EditorT
         {btn("Список", () => editor.chain().focus().toggleBulletList().run(), <List size={20} strokeWidth={2.2} />, {
           active: editor.isActive("bulletList"),
         })}
-        {btn("Фото", onInsertImage, uploading ? <Spinner size={16} /> : <ImageIcon size={20} strokeWidth={2.2} />, { disabled: uploading })}
+        {btn("Фото", onInsertImage, <ImageIcon size={20} strokeWidth={2.2} />)}
         {onOpenRecorder && btn("Голос", onOpenRecorder, <Mic size={20} strokeWidth={2.2} />, { tone: "lime" })}
         {btn(expanded ? "Скрыть инструменты" : "Ещё инструменты", () => setExpanded((v) => !v), expanded ? <X size={20} strokeWidth={2.4} /> : <Plus size={20} strokeWidth={2.4} />, {
           active: expanded,

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Bell, RefreshCw } from "lucide-react";
 import { useMarkAllNotificationsRead, useMarkNotificationRead, useNotifications } from "../api/hooks";
 import { dateLocale } from "../i18n";
+import { uploadQueue } from "../lib/uploadQueue";
 
 export default function NotificationBell({
   updateAvailable,
@@ -73,7 +74,7 @@ export default function NotificationBell({
                 <div className="flex-1">
                   <div className="text-sm text-primary">Доступна новая версия приложения</div>
                   <button
-                    onClick={() => window.location.reload()}
+                    onClick={() => uploadQueue.guardLeave("reload", () => window.location.reload())}
                     className="mt-1 rounded bg-accent px-2 py-0.5 text-xs text-on-accent"
                   >
                     Обновить страницу

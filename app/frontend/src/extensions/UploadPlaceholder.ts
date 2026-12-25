@@ -21,6 +21,9 @@ export const UploadPlaceholder = Node.create({
   name: "uploadPlaceholder",
   group: "block",
   atom: true,
+  // Не выделяется щелчком: выделенный узел заменяется первой же набранной
+  // буквой, и карточка идущей загрузки пропадала бы из-под рук.
+  selectable: false,
 
   addAttributes() {
     return {
