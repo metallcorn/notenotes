@@ -39,7 +39,10 @@
     - {path: "{{ notenotes_data_dir }}"}
     - {path: "{{ notenotes_data_dir }}/postgres"}
     - {path: "{{ notenotes_data_dir }}/redis"}
-    - {path: "{{ notenotes_data_dir }}/uploads"}
+    # 0700: в контейнере backend рядом с приложением исполняется код
+    # ассистента от отдельного пользователя — файлы ему не видны
+    # (app/backend/app/incoming.py::close_upload_dir ставит то же при старте).
+    - {path: "{{ notenotes_data_dir }}/uploads", mode: "0700"}
     - {path: "{{ restic_staging_dir }}", mode: "0700"}
     - {path: "{{ notenotes_secrets_dir }}", mode: "0700"}
 

@@ -188,7 +188,9 @@ async def lifespan(app: FastAPI):
 # временно вручную, если понадобится.
 app = FastAPI(title="Notenotes", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 # Приём тела запроса: временные файлы — на шифрованный том, слишком
-# большой запрос — отказ до чтения (app/incoming.py).
+# большой запрос — отказ до чтения; каталог загрузок закрыт от кода
+# ассистента (app/incoming.py).
+incoming.close_upload_dir()
 incoming.use_encrypted_tempdir()
 app.add_middleware(incoming.BodySizeGate)
 app.include_router(ai_text.router)
