@@ -45,7 +45,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -706,6 +706,57 @@ async def tick(db: AsyncSession, now: datetime | None = None) -> None:
                 dose = None
         if dose is None:
             await ensure_open_dose(db, item, now)
+    await close_orphan_pings(db, now)
+
+
+# Пинг, у которого нет открытого приёма: рутина удалена (в корзине или
+# насовсем) либо приёма с таким id в ней уже нет. Одним запросом, чтобы
+# пинг и приём читались из одного снимка базы, — иначе только что
+# заведённый соседним запросом приём сошёл бы за пропавший.
+_ORPHAN_PINGS = text(
+    """
+    SELECT n.id FROM notifications n
+    WHERE n.type = :type AND n.resolved_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1
+        FROM items i, jsonb_array_elements(coalesce(i.properties->'doses', '[]'::jsonb)) d
+        WHERE i.id::text = n.payload->>'item_id'
+          AND i.material_type = :material AND i.deleted_at IS NULL
+          AND d->>'id' = n.payload->>'dose_id' AND d->>'status' = :pending
+      )
+    """
+)
+
+
+async def close_orphan_pings(db: AsyncSession, now: datetime | None = None) -> int:
+    """Закрыть пинги, которым уже нечего напоминать.
+
+    Страховка на случай, когда рутина исчезла в обход close_open: такой
+    пинг не уходит сам (tick обходит только живые рутины) и не закрывается
+    человеком — карточка висит в «Активности» у каждого участника.
+    """
+    from app import telegram_bot
+
+    now = now or _now()
+    await db.flush()
+    ids = (
+        await db.execute(_ORPHAN_PINGS, {"type": NOTIFICATION_TYPE, "material": MATERIAL_TYPE, "pending": STATUS_PENDING})
+    ).scalars().all()
+    if not ids:
+        return 0
+    notifications = list((await db.execute(select(Notification).where(Notification.id.in_(ids)))).scalars().all())
+    links = await _links_for(db, [n.user_id for n in notifications])
+    for n in notifications:
+        n.resolved_at = n.resolved_at or now
+        n.dispatched_at = n.dispatched_at or now
+        message_id = (n.payload or {}).get("telegram_message_id")
+        chat_id = links.get(n.user_id)
+        if message_id and chat_id:
+            await telegram_bot.delete_message(chat_id, message_id)
+            n.payload = {k: v for k, v in (n.payload or {}).items() if k != "telegram_message_id"}
+        await realtime.notify_user(n.user_id)
+    logger.warning("Рутины: закрыто пингов без открытого приёма — %d", len(notifications))
+    return len(notifications)
 
 
 # --- доставка и кнопки ---------------------------------------------------

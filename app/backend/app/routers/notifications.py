@@ -135,7 +135,12 @@ async def resolve_notification(
     notification = await db.get(Notification, notification_id)
     if notification is None or notification.user_id != user.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Уведомление не найдено")
-    if notification.type == routines.NOTIFICATION_TYPE:
+    if (
+        notification.type == routines.NOTIFICATION_TYPE
+        # Приёма уже нет (рутина удалена, приём закрыт иначе) — отмечать
+        # нечего, но карточку человек закрыть должен: ниже, как обычную.
+        and await routines.dose_for_notification(db, user.id, notification.id) is not None
+    ):
         # Пинг приёма: «сделано» — это «дал», и закрывается приём целиком,
         # у всех участников (app/routines.py), а не одна эта строка.
         await _routine_action(db, notification, user, lambda item, dose_id: routines.mark_done(db, item, dose_id, user=user))

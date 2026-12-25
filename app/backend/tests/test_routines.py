@@ -448,6 +448,60 @@ async def test_delete_closes_open_pings(auth_client, db_session, test_user):
     assert r.status_code == 404
 
 
+async def _orphan(db_session, routine_id) -> None:
+    """Рутина исчезла в обход close_open: приём в ней остался открытым."""
+    item = await db_session.get(Item, routine_id)
+    item.deleted_at = datetime.now(timezone.utc)
+    await db_session.commit()
+
+
+async def test_tick_closes_pings_of_routine_deleted_without_closing(auth_client, db_session, test_user, monkeypatch):
+    space_id = await _space(auth_client)
+    await _member(db_session, auth_client, space_id)
+    gone = await _routine(auth_client, space_id)
+    alive = await _routine(auth_client, space_id, title="Krople")
+    db_session.add(TelegramLink(user_id=test_user.id, chat_id=8, space_id=space_id))
+    mine = next(n for n in await _notifications(db_session, gone["id"]) if n.user_id == test_user.id)
+    mine.payload = {**mine.payload, "telegram_message_id": 444}
+    await db_session.commit()
+    deleted = []
+
+    async def fake_delete(chat_id, message_id):
+        deleted.append((chat_id, message_id))
+
+    monkeypatch.setattr(telegram_bot, "delete_message", fake_delete)
+
+    # Пока рутина жива, проход ничего не закрывает.
+    await routines.tick(db_session)
+    await db_session.commit()
+    assert all(n.resolved_at is None for n in await _notifications(db_session, gone["id"]))
+
+    await _orphan(db_session, gone["id"])
+    await routines.tick(db_session)
+    await db_session.commit()
+
+    closed = await _notifications(db_session, gone["id"])
+    assert len(closed) == 2 and all(n.resolved_at is not None for n in closed)
+    assert deleted == [(8, 444)], "сообщение с кнопками убрано из чата"
+    assert all("telegram_message_id" not in n.payload for n in closed)
+    # Соседняя рутина с открытым приёмом не задета.
+    assert all(n.resolved_at is None for n in await _notifications(db_session, alive["id"]))
+    # Второй проход закрывать уже нечего.
+    assert await routines.close_orphan_pings(db_session) == 0
+
+
+async def test_ping_without_dose_can_be_closed_by_hand(auth_client, db_session, test_user):
+    space_id = await _space(auth_client)
+    routine = await _routine(auth_client, space_id)
+    await _orphan(db_session, routine["id"])
+    (mine,) = await _notifications(db_session, routine["id"])
+
+    r = await auth_client.post(f"/api/notifications/{mine.id}/resolve")
+
+    assert r.status_code == 200, r.text
+    assert r.json()["resolved_at"] is not None
+
+
 async def test_generic_resolve_and_snooze_route_to_routine(auth_client, db_session, test_user):
     space_id = await _space(auth_client)
     other = await _member(db_session, auth_client, space_id)

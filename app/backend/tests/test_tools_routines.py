@@ -294,3 +294,26 @@ def test_schedule_from_args_takes_weekdays_only_with_interval():
     # Обновление: интервал меняем, дни остаются.
     kept = _schedule_from_args({"every_minutes": 86400}, current=schedule.model_dump())
     assert kept.weekdays == [5] and kept.first_at == "10:00"
+
+
+async def test_delete_note_on_routine_closes_open_pings(auth_client, db_session, test_user):
+    """Рутину удалили через ассистента (delete_note) — открытый приём
+    закрывается у всех, как при удалении из интерфейса. Раньше пинг
+    оставался висеть карточкой, которую нельзя было закрыть."""
+    from app.tools.notes import delete_note
+
+    space_id = await _space(auth_client)
+    other = await _member(db_session, auth_client, space_id)
+    ctx = _ctx(db_session, test_user, space_id)
+    routine = await create_routine(ctx, {"title": "Tabletka dla Burka", "times": ["08:00", "20:00"]})
+    pings = await _pings(db_session, routine["id"])
+    assert {n.user_id for n in pings} == {test_user.id, other.id} and all(n.resolved_at is None for n in pings)
+
+    await delete_note(ctx, {"item_id": routine["id"]})
+
+    item = await db_session.get(Item, uuid.UUID(routine["id"]))
+    await db_session.refresh(item)
+    assert item.deleted_at is not None
+    assert [d for d in item.properties["doses"] if d["status"] == STATUS_PENDING] == []
+    pings = await _pings(db_session, routine["id"])
+    assert len(pings) == 2 and all(n.resolved_at is not None for n in pings)

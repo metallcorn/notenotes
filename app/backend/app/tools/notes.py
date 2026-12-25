@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
-from app import collab, realtime
+from app import collab, realtime, routines
 from app.core.config import get_settings
 from app.deps import ensure_space_access, is_vault_space
 from app.llm.base import ToolDefinition
@@ -474,6 +474,12 @@ DELETE_NOTE = ToolDefinition(
 async def delete_note(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     item = await _get_item_cross_space(ctx, args.get("item_id"))
     item.deleted_at = datetime.now(timezone.utc)
+    if item.material_type == routines.MATERIAL_TYPE:
+        # То же, что в routers/items.py::delete_item. Здесь этого не было:
+        # рутину удалили через ассистента, а пинг открытого приёма остался
+        # висеть у всех участников — и не закрывался, потому что «Сделано»
+        # упиралось в «Рутина не найдена».
+        await routines.close_open(ctx.db, item, user_id=ctx.user_id)
     await ctx.db.commit()
     await realtime.notify_space(item.space_id, "items")
     return {"id": str(item.id), "deleted": True}
