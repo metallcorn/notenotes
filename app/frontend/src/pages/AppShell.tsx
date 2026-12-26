@@ -4,7 +4,7 @@ import { Bell, ChevronLeft, ChevronRight, FileStack, LayoutGrid, Lock, Sparkles,
 import { useSpaces } from "../api/hooks";
 import { uiStorage, type ViewMode } from "../lib/storage";
 import { withViewTransition } from "../lib/viewTransition";
-import { useResizeHandle } from "../lib/useResizablePanel";
+import { useCollapsibleWidth, useResizeHandle } from "../lib/useResizablePanel";
 import { useVersionCheck } from "../lib/useVersionCheck";
 import { useSpaceSync } from "../lib/useSpaceSync";
 import { useNotificationSync } from "../lib/useNotificationSync";
@@ -603,6 +603,7 @@ export default function AppShell() {
     // весь интерфейс" при сворачивании). Теперь ширина — числовое
     // состояние (см. sidebarWidth ниже), а не display:none/flex, поэтому
     // сворачивание анимируется обычным CSS-переходом width, без снимков.
+    // Что при этом с содержимым панели — useCollapsibleWidth.
     setSidebarCollapsed((v) => {
       const next = !v;
       uiStorage.setSidebarCollapsed(next);
@@ -618,6 +619,8 @@ export default function AppShell() {
     });
   }
 
+  const sidebarStyle = useCollapsibleWidth(sidebarCollapsed, sidebarWidth);
+  const listStyle = useCollapsibleWidth(listCollapsed, listPanelWidth);
   const sidebarHandle = useResizeHandle({
     width: sidebarWidth,
     collapsed: sidebarCollapsed,
@@ -758,15 +761,13 @@ export default function AppShell() {
           Это молча обрезало любой попап, всплывающий ЗА пределы панели по
           вертикали — выпадающее меню шаблонов заметки (NoteTemplateMenu)
           рисовалось, но было невидимым и съедало следующий клик своим
-          fixed-бэкдропом. Косметика ширины не стоила этой цены — убрано. */}
+          fixed-бэкдропом. Косметика ширины не стоила этой цены — убрано.
+          Свёрнутую панель обрезает useCollapsibleWidth (overflow-x: clip
+          вторую ось не трогает). */}
       <div className="flex min-h-0 flex-1" onPointerDown={onSwipePointerDown} onPointerUp={onSwipePointerUp}>
       <aside
         className={`${mobileView === "sidebar" ? "flex" : "hidden"} w-full shrink-0 flex-col bg-app lg:flex`}
-        style={
-          isDesktop
-            ? { width: sidebarCollapsed ? 0 : sidebarWidth, transition: "width 180ms ease-out" }
-            : undefined
-        }
+        style={isDesktop ? sidebarStyle : undefined}
       >
         {/* «Главная» на телефоне (макет 21.10): приветствие, дата, аватар
             с меню профиля, колокольчик и поиск. На десктопе строка поиска
@@ -929,12 +930,15 @@ export default function AppShell() {
           неё же вместо кнопки (спека Pointer Events) — кнопка визуально
           была на месте, но ничего не нажималось. Полоска и кнопка теперь
           СЁСТРЫ (не родитель/потомок) внутри общего relative-обёртки —
-          события одной больше не проходят через другую. */}
-      <div className="relative hidden w-2 shrink-0 lg:block">
+          события одной больше не проходят через другую.
+          У свёрнутой панели полоска шире кнопки: иначе кнопка наполовину
+          уезжала за левый край окна, а при двух свёрнутых панелях две
+          кнопки ложились друг на друга. */}
+      <div className={`relative hidden shrink-0 transition-[width] duration-200 lg:block ${sidebarCollapsed ? "w-7" : "w-2"}`}>
         <div
           {...sidebarHandle}
-          title="Потяните, чтобы изменить ширину панели"
-          className="absolute inset-0 cursor-col-resize touch-none hover:bg-muted-active"
+          title={sidebarCollapsed ? undefined : "Потяните, чтобы изменить ширину панели"}
+          className={`absolute inset-0 touch-none ${sidebarCollapsed ? "" : "cursor-col-resize hover:bg-muted-active"}`}
         />
         <button
           onClick={toggleSidebar}
@@ -963,11 +967,7 @@ export default function AppShell() {
                 aside выше — этот блок держит NoteTemplateMenu. */}
             <div
               className={`${mobileView === "list" ? "flex" : "hidden"} w-full shrink-0 flex-col lg:flex`}
-              style={
-                isDesktop
-                  ? { width: listCollapsed ? 0 : listPanelWidth, transition: "width 180ms ease-out" }
-                  : undefined
-              }
+              style={isDesktop ? listStyle : undefined}
             >
               {viewMode === "notes" ? (
                 <>
@@ -1030,11 +1030,11 @@ export default function AppShell() {
               )}
             </div>
 
-            <div className="relative hidden w-2 shrink-0 lg:block">
+            <div className={`relative hidden shrink-0 transition-[width] duration-200 lg:block ${listCollapsed ? "w-7" : "w-2"}`}>
               <div
                 {...listHandle}
-                title="Потяните, чтобы изменить ширину списка"
-                className="absolute inset-0 cursor-col-resize touch-none hover:bg-muted-active"
+                title={listCollapsed ? undefined : "Потяните, чтобы изменить ширину списка"}
+                className={`absolute inset-0 touch-none ${listCollapsed ? "" : "cursor-col-resize hover:bg-muted-active"}`}
               />
               <button
                 onClick={toggleList}

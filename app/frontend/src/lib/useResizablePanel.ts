@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 
 // Реальный найденный баг: pointermove у браузера срабатывает просто при
 // наведении курсора на элемент, независимо от того, зажата ли кнопка —
@@ -38,4 +38,43 @@ export function useResizeHandle({
   }
 
   return { onPointerDown, onPointerMove, onPointerUp };
+}
+
+export const COLLAPSE_MS = 180;
+
+// Ширина сворачиваемой панели вместе с тем, что с её содержимым делать,
+// пока она свёрнута или едет.
+//
+// Реальная жалоба: боковую панель свернули — аватар, имя и колокольчик
+// легли поверх списка заметок. Ширина становилась нулём, а содержимое
+// ничем не обрезалось: overflow-x-hidden отсюда убрали раньше, потому что
+// он превращал overflow-y в auto и резал всплывающие меню по вертикали.
+//
+// - overflow-x: clip, а не hidden — clip вторую ось не трогает, меню
+//   по-прежнему вылезают вверх и вниз. И только пока панель свёрнута или
+//   едет: у развёрнутой меню вправе выйти и вбок.
+// - visibility: hidden у свёрнутой (после анимации, иначе содержимое
+//   исчезло бы раньше, чем панель уехала) — чтобы Tab не заходил в
+//   невидимые кнопки.
+export function useCollapsibleWidth(collapsed: boolean, width: number): CSSProperties {
+  const [seen, setSeen] = useState(collapsed);
+  const [moving, setMoving] = useState(false);
+  // Сравнение в рендере, а не в эффекте: эффект отработал бы после
+  // отрисовки, и на кадр содержимое всё равно вылезло бы.
+  if (seen !== collapsed) {
+    setSeen(collapsed);
+    setMoving(true);
+  }
+  useEffect(() => {
+    if (!moving) return;
+    const timer = setTimeout(() => setMoving(false), COLLAPSE_MS + 40);
+    return () => clearTimeout(timer);
+  }, [moving, collapsed]);
+
+  return {
+    width: collapsed ? 0 : width,
+    transition: `width ${COLLAPSE_MS}ms ease-out`,
+    overflowX: collapsed || moving ? "clip" : undefined,
+    visibility: collapsed && !moving ? "hidden" : undefined,
+  };
 }
